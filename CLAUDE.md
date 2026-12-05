@@ -60,7 +60,7 @@ CLI 是单个 Go 二进制，有三个核心命令：
 - `main.go` — CLI 入口：子命令分发和 --version
 - `internal/cli/` — 命令实现
   - `init.go` — Hook 安装逻辑：hooks 始终写入全局 `~/.claude/settings.json`，深度合并以避免覆盖已有配置；`--global` 仅决定 `.cvox.json` 位置（家目录 vs 项目根目录）；懒清理旧的项目级 `settings.local.json` hooks；交互式选择语言和通知方式（语音/桌面/两者）。两个提示都额外提供「Inherit」选项（列在末尾、非默认）：选中即不写入对应字段，回退到父层。提示里 `Inherit (X)` 的 X 由 `config.LoadForInherit(global)` 计算 —— 只看父层（非 global=默认值+`~/.cvox.json`，global=仅默认值），不含正要被覆盖的目标文件
-  - `notify.go` — 事件处理、TTS 调用、桌面通知调用；包含内置静音名单 `MUTED_NOTIFICATION_TOOLS`（见关键设计）。opt-in 通过配置默认值实现，`notify` 本身不包含"文件存在"检查。当 `cfg.Debug` 为 true 时，`writeDebugLog` 把事件（`hook_event_name`/`tool_name`/`cwd` 三个已解析字段）追加写入 `<cwd>/.cvox.log`（best-effort，失败只写 stderr）
+  - `notify.go` — `cvox notify` 的薄封装：检测 stdin 是否为终端、取进程 cwd 作回退，然后调用 `internal/notify` 的 `notify.Run`（事件处理本身都在那里）
   - `remove.go` — 移除逻辑：默认删除项目 `.cvox.json` + 清理旧的项目 cvox hooks，不触碰全局 hooks；`--global` 删除全局 hooks + `~/.cvox.json`
 - `internal/hooks/` — Hook 定义（`hooks.go`）：权限提示只挂载 PermissionRequest（matcher `""`）— CLI 和 Desktop 权限对话框都触发 PermissionRequest；CLI 额外触发 Notification（matcher `permission_prompt`）而 Desktop 不触发，所以已弃用以避免 CLI 双响；stop 对应任务完成
 - `internal/config/` — 三层配置合并（`config.go`）：默认值 → `~/.cvox.json` → 项目 `.cvox.json`；`tts.enabled`/`desktop.enabled` 默认为 `false`（见关键设计"通过默认值 opt-in"）；顶层 `debug`（扁平布尔，非 `debug.enabled`）默认 `false`，仅 notify 路径读取，`init`/`WriteProject` 不写入（手动编辑）。`Load` 合并全部三层；`LoadForInherit(global)` 只合并父层（非 global=默认值+`~/.cvox.json`，global=仅默认值），供 init 的「Inherit (X)」提示展示继承值用。`WriteProject` 的 `ProjectInput` 字段是指针类型，nil 表示「继承」—— 会删除已有 key 并清理空对象
@@ -68,8 +68,9 @@ CLI 是单个 Go 二进制，有三个核心命令：
 - `internal/notify/` — 平台特定的通知实现
   - `tts.go` — TTS 引擎检测和命令构建（`say`/`espeak`/SAPI PowerShell）
   - `desktop.go` — 桌面通知命令构建（`osascript`/`notify-send`/PowerShell NotifyIcon）
-  - `mute.go` — 通知路径的内置静音名单（`MUTED_NOTIFICATION_TOOLS`），glob 模式匹配（仅 `*` 特殊，`!` 前缀否定，后匹配项胜出）
-  - `notify.go` — 事件处理编排：stdin 读取、事件映射、静音检查、语音+桌面通知的并发分发
+  - `mute.go` — 通知路径的内置静音名单（`mutedNotificationTools`），glob 模式匹配（仅 `*` 特殊，`!` 前缀否定，后匹配项胜出）
+  - `stopmute.go` — Stop 路径的内置静音规则（`stopMuteReason`）：`background_tasks` 有 running 的后台 subagent，或 Desktop 子会话里由已知自动来源（`host_synthetic`/`task_notification`）发起、且中途没插入用户消息的轮次（读 transcript 判定），见关键设计
+  - `notify.go` — 事件处理编排：stdin 读取、事件映射、静音检查（`muteReasonFor` 汇总通知/Stop 两条路径的静音原因）、语音+桌面通知的并发分发。opt-in 通过配置默认值实现，`Run` 本身不包含"文件存在"检查。当 `cfg.Debug` 为 true 时，`writeDebugLog` 把事件（`hook_event_name`/`tool_name`/`cwd` 三个已解析字段）追加写入 `<cwd>/.cvox.log`（best-effort，失败只写 stderr）；被内置静音规则拦下的事件行尾带 `muted=<reason>`（`tool`/`background_tasks`/`child_session`）
 
 ### 关键设计决策
 
@@ -80,6 +81,14 @@ CLI 是单个 Go 二进制，有三个核心命令：
 - **跨平台桌面通知**：macOS `osascript` / Linux `notify-send` / Windows PowerShell NotifyIcon
 - **配置消息支持 `{project}` 占位符**
 - **内置静音名单**（`mute.go`）：`PermissionRequest` hook 在工具"进入权限流程"时触发，早于实际对话框出现。Claude Desktop 的 Preview 工具会被自动批准、从不显示对话框，但 hook 仍然触发，导致多余语音。hook 输入没有字段能区分"真实确认 vs 自动批准"（只有 `tool_name`/`tool_input`/`permission_suggestions`，且 `permission_suggestions` 存在与否与对话框出现不相关，甚至会反转），所以通过 `tool_name` 匹配名单静音。语法：单数组，仅 `*` 通配符，`!` 前缀否定，后项覆盖前项（镜像 Claude Code 权限规则）。当前覆盖 `mcp__Claude_Preview__*` 和 `mcp__Claude_Browser__*`（同一套 Preview 工具在新旧 MCP server 名下的两个命名空间），并各自否定 `preview_start`（该工具在 Claude Desktop 确实显示确认对话框，被通配符错误静音）。如果其他 Preview 工具也显示对话框，添加 `"!mcp__Claude_Browser__preview_xxx"` 允许它们。仅影响通知（权限）路径，不影响 stop。对用户透明，不暴露为配置选项。
+- **Stop 内置静音**（`stopmute.go`）：Stop 只在会话真正在等用户时才提醒，以下两种情况静音（仅 Stop 路径，不影响 PermissionRequest；内置、不暴露配置）：
+  1. Stop 输入的 `background_tasks` 里有 `type == "subagent"` 且 `status == "running"` 的条目 —— 会话只是暂停，后台 subagent 结束后会自动唤醒它（官方文档描述的就是这个用途）。后台 shell（`type == "shell"`）和未知类型不算：dev server、watch 进程这类后台命令会一直 running 到会话结束，按它们静音会让之后每次 Stop 都没声音，所以失败放行。`background_tasks` 在 `hookInput` 里保持 `json.RawMessage`，单独解码，形状不对只会让这条规则失效，不会让整个 payload 解码失败。
+  2. 当前会话是 Claude Desktop 开出的子会话，且本轮不是用户亲手发起的。Desktop 子会话的 Stop 输入没有任何标记（无 `agent_id`），只能读 `transcript_path`：第一条「真实 user prompt」（`type == "user"`、非 `isMeta`、`message.content` 不含 `tool_result` 块）的 `turnOrigin == "host_synthetic"` 即子会话（正文以 `<system-reminder>` 开头，不可靠，所以不看正文）；本轮来源用 Stop 的 `prompt_id` 匹配条目 `promptId` 得到的真实 prompt 的 `turnOrigin`：只有已知的自动来源（`host_synthetic` 子会话事件、`task_notification`）静音；`human`、`sdk`（在 Claude Desktop 里手打的斜杠命令就是这个值）以及任何未知值都照常提醒。轮次进行中插入的消息记为 `type == "attachment"`、`attachment.type == "queued_command"` 的条目（排在本轮 prompt 之后）：`attachment.origin.kind` 是已知自动来源（`task-notification` 后台任务通知、`peer` 子 agent 消息）的不影响判定；没有 `origin` 或 kind 是没见过的值，就当作用户在轮次中途打的字，照常提醒。本机数据里只见过这两种 kind，用户中途插话的条目长什么样未核实，所以按 fail-open 处理。
+  - 子 agent（Agent 工具）结束只触发 `SubagentStop` 不触发 `Stop`，cvox 没挂 SubagentStop，无需处理。主会话被 task-notification / 子会话消息唤醒后停下的那一轮照常提醒（主会话首条 prompt 是 `human`）。
+  - **全部 fail-open**：`turnOrigin` 是未文档化的内部字段，所以 transcript 读不到、字段缺失、JSON 坏、找不到对应条目、`turnOrigin` 是没见过的值都按照常提醒处理。`Run` 解码 stdin 时容忍 `json.UnmarshalTypeError`（Go 仍会填好其他字段），某个字段类型不对只让用到它的规则失效，不会丢掉整个事件。
+  - **性能**：`bufio.Reader.ReadBytes` 流式读（不用 `bufio.Scanner`，避免含图片的超长行超出 token 上限）；不含 `"user"` 字节的行不做 JSON 解码；主会话读到首条 prompt 即返回；子会话在匹配到 `prompt_id` 之前只解码含该 prompt_id 的行；匹配后接着读完文件尾（Stop 属于最新一轮，所以这段就是本轮），只解码含 `"queued_command"` 字节的行。仅当本次会提醒（stop 开启且 TTS/桌面任一开启）或 `debug` 开启时才评估，静音项目不读 transcript。
+  - 未核实：Desktop 本地子会话运行时是否出现在父会话的 `background_tasks` 里。
+  - 未核实：以 fork 方式（带父会话上下文）开出的子会话，transcript 是否会复制父会话历史。如果会，第一条真实 prompt 就是父会话的 `human`，这个子会话会被当成主会话、照常提醒（fail-open，只是多响）。本机现有的子会话 transcript 第一条真实 prompt 都是 `host_synthetic`。
 - **Hook 安装使用 marker 子字符串实现幂等性**
 - **Go 特定**：settings 读写使用 `github.com/tidwall/gjson`/`sjson`/`pretty` 来逐字节保留用户的 settings.json 键顺序和未知字段，只编辑 `hooks` 键。这避免了标准库 `map[string]any` 在 JSON 序列化时按字母顺序重排键的行为，这会产生嘈杂的 diff。
 
