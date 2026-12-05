@@ -44,6 +44,12 @@ import (
 //
 // Not verified: whether a running Desktop local child session shows up in the
 // parent's background_tasks.
+//
+// Known gap in rule 3: Claude Desktop stops auto-waking a session after many
+// session reports in a row with no user message; the report then waits for the
+// user's next turn. If that happens right after a muted session_pending Stop
+// (and the child's own Stop was muted as child_session), nothing alerts. The
+// cap's value is not visible in the transcript, so cvox can't account for it.
 
 const (
 	muteReasonBackgroundTasks = "background_tasks"
@@ -96,8 +102,9 @@ func hasRunningBackgroundTask(raw json.RawMessage) bool {
 	return false
 }
 
-// transcriptEntry is the subset of a transcript JSONL line the child-session
-// rule needs. message.content stays raw so big prompts aren't fully decoded.
+// transcriptEntry is the subset of a transcript JSONL line scanTurn needs to
+// find user prompts and their origin. message.content stays raw so big prompts
+// aren't fully decoded.
 type transcriptEntry struct {
 	Type       string `json:"type"`
 	IsMeta     bool   `json:"isMeta"`

@@ -91,6 +91,7 @@ CLI 是单个 Go 二进制，有三个核心命令：
   - **全部 fail-open**：`turnOrigin` 是未文档化的内部字段，所以 transcript 读不到、字段缺失、JSON 坏、找不到对应条目、`turnOrigin` 是没见过的值都按照常提醒处理。`Run` 解码 stdin 时容忍 `json.UnmarshalTypeError`（Go 仍会填好其他字段），某个字段类型不对只让用到它的规则失效，不会丢掉整个事件。
   - **性能**：`bufio.Reader.ReadBytes` 流式读（不用 `bufio.Scanner`，避免含图片的超长行超出 token 上限）；第 2、3 条共用 `scanTurn` 一次扫描，不把文件读两遍；不含 `"user"` 字节的行在匹配前不做 JSON 解码；首条真实 prompt 之后，匹配到 `prompt_id` 之前只解码含该 prompt_id 的行（主会话也要扫到本轮，不再读到首条 prompt 就返回）；本轮 prompt 的来源不是已知自动来源就立即返回；匹配后接着读完文件尾（Stop 属于最新一轮，所以这段就是本轮），只解码含 `"queued_command"`、`start_session` 字节的行和含待配对 `tool_use_id` 的行。约 6 MB transcript 的最坏情况扫描约 2 ms（`BenchmarkTurnScan`）。仅当本次会提醒（stop 开启且 TTS/桌面任一开启）或 `debug` 开启时才评估，静音项目不读 transcript。
   - 未核实：Desktop 本地子会话运行时是否出现在父会话的 `background_tasks` 里。
+  - 已知缺口（第 3 条）：Claude Desktop 在连续很多次子会话回报都没有用户消息后，不再自动唤醒会话，回报改为等用户下一轮。若这正好发生在一次被 `session_pending` 静音的 Stop 之后（子会话自己的 Stop 又按第 2 条静音），整条链停下时不会有任何提醒。上限值在 transcript 里看不到、应用包里也没找到常量，cvox 无法据此判断，所以不处理。
   - 未核实：以 fork 方式（带父会话上下文）开出的子会话，transcript 是否会复制父会话历史。如果会，第一条真实 prompt 就是父会话的 `human`，这个子会话会被当成主会话、照常提醒（fail-open，只是多响）。本机现有的子会话 transcript 第一条真实 prompt 都是 `host_synthetic`。
 - **Hook 安装使用 marker 子字符串实现幂等性**
 - **Go 特定**：settings 读写使用 `github.com/tidwall/gjson`/`sjson`/`pretty` 来逐字节保留用户的 settings.json 键顺序和未知字段，只编辑 `hooks` 键。这避免了标准库 `map[string]any` 在 JSON 序列化时按字母顺序重排键的行为，这会产生嘈杂的 diff。
