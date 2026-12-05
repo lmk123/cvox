@@ -238,6 +238,13 @@ func TestProjectInputInheritsFromParent(t *testing.T) {
 			want: config.ProjectInput{Project: "dir", Language: ptr("ja"), TTSEnabled: ptr(true), DesktopEnabled: ptr(false)},
 		},
 		{
+			// Dropping the notification template would let the parent's custom
+			// message take over that alert, so it stays; stop still migrates.
+			name: "legacy template kept where parent has a custom message", parent: customParent,
+			existing: &config.Partial{Hooks: legacyParent.Hooks},
+			want:     config.ProjectInput{Project: "dir", Language: ptr("zh-cn"), NotificationMsg: ptr(zh.Notification), TTSEnabled: ptr(true), DesktopEnabled: ptr(false)},
+		},
+		{
 			name: "own legacy templates still migrate", parent: parent,
 			existing: &config.Partial{Hooks: legacyParent.Hooks},
 			want:     config.ProjectInput{Project: "dir", Language: ptr("zh-cn")},
@@ -264,8 +271,14 @@ func TestMethodLabelInherited(t *testing.T) {
 	if got, want := methodLabel(ptr(true), nil, parent), "voice + desktop (partly inherited from ~/.cvox.json)"; got != want {
 		t.Errorf("methodLabel = %q, want %q", got, want)
 	}
-	if got, want := languageLabel(nil), "inherited from ~/.cvox.json"; got != want {
-		t.Errorf("languageLabel(nil) = %q, want %q", got, want)
+	if got, want := languageLabel(nil, nil), "inherited from ~/.cvox.json"; got != want {
+		t.Errorf("languageLabel(nil, nil) = %q, want %q", got, want)
+	}
+	if got, want := languageLabel(nil, &config.Partial{Language: ptr("ja")}), "ja (inherited from ~/.cvox.json)"; got != want {
+		t.Errorf("languageLabel(nil, ja) = %q, want %q", got, want)
+	}
+	if got, want := languageLabel(ptr("en"), &config.Partial{Language: ptr("ja")}), "en"; got != want {
+		t.Errorf("languageLabel(en, ja) = %q, want %q", got, want)
 	}
 }
 
@@ -277,7 +290,7 @@ func TestLanguageLabel(t *testing.T) {
 		"fr":    `"fr" → en`,
 	}
 	for in, want := range tests {
-		if got := languageLabel(&in); got != want {
+		if got := languageLabel(&in, nil); got != want {
 			t.Errorf("languageLabel(%q) = %q, want %q", in, got, want)
 		}
 	}

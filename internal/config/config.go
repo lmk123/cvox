@@ -4,6 +4,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -133,9 +134,9 @@ func readPartial(path string) *partial {
 }
 
 // ReadPartialStrict is the strict counterpart of ReadPartial for callers that
-// are about to rewrite the file: a missing file yields (nil, nil), but a file
-// that exists and cannot be read or parsed is an error, so it is never
-// mistaken for "empty" and overwritten.
+// are about to rewrite the file: a missing (or empty, whitespace-only) file
+// yields (nil, nil), but a file that exists with content that cannot be read or
+// parsed is an error, so it is never mistaken for "empty" and overwritten.
 func ReadPartialStrict(path string) (*Partial, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -143,6 +144,9 @@ func ReadPartialStrict(path string) (*Partial, error) {
 			return nil, nil
 		}
 		return nil, err
+	}
+	if len(bytes.TrimSpace(content)) == 0 {
+		return nil, nil
 	}
 	var p partial
 	if err := json.Unmarshal(content, &p); err != nil {

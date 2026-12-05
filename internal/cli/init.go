@@ -32,7 +32,9 @@ func ptr[T any](v T) *T {
 // Legacy migration: older versions of init wrote the full built-in message
 // templates into hooks.*.message instead of a language. When the file has no
 // language and both messages exactly match one locale's templates, they are
-// dropped in favour of `language: <that locale>`. Custom messages are kept.
+// dropped in favour of `language: <that locale>`. Custom messages are kept, and
+// so is a template whose event has a custom message in parent: dropping it
+// would let that parent message take over the alert.
 func projectInput(existing, parent *config.Partial, defaultName, detectedLang string) config.ProjectInput {
 	in := config.ProjectInput{
 		Project:        defaultName,
@@ -61,8 +63,14 @@ func projectInput(existing, parent *config.Partial, defaultName, detectedLang st
 		in.Language = existing.Language
 	} else if code, ok := legacyLanguage(in.NotificationMsg, in.StopMsg); ok {
 		in.Language = ptr(code)
-		in.NotificationMsg = nil
-		in.StopMsg = nil
+		// A custom parent message is only overridden by the project's own
+		// message, not by its language, so keep that event's template.
+		if !hasCustomMessage(parentNotification(parent)) {
+			in.NotificationMsg = nil
+		}
+		if !hasCustomMessage(parentStop(parent)) {
+			in.StopMsg = nil
+		}
 	} else if parentSetsLanguage(parent) {
 		in.Language = nil
 	}
@@ -100,6 +108,34 @@ func parentSetsLanguage(p *config.Partial) bool {
 	return false
 }
 
+func parentNotification(p *config.Partial) *config.PartialEvent {
+	if p.Hooks == nil {
+		return nil
+	}
+	return p.Hooks.Notification
+}
+
+func parentStop(p *config.Partial) *config.PartialEvent {
+	if p.Hooks == nil {
+		return nil
+	}
+	return p.Hooks.Stop
+}
+
+// hasCustomMessage reports whether ev sets a message that is not one of the
+// built-in templates (which a project `language` would replace anyway).
+func hasCustomMessage(ev *config.PartialEvent) bool {
+	if ev == nil || ev.Message == nil || *ev.Message == "" {
+		return false
+	}
+	for _, m := range config.Locales {
+		if *ev.Message == m.Notification || *ev.Message == m.Stop {
+			return false
+		}
+	}
+	return true
+}
+
 // legacyLanguage reports which locale's built-in templates the two messages
 // are, if both are set and match the same locale exactly.
 func legacyLanguage(notification, stop *string) (string, bool) {
@@ -117,12 +153,15 @@ func legacyLanguage(notification, stop *string) (string, bool) {
 // languageLabel describes the language for init's summary line. It shows the
 // language that actually takes effect, plus the raw value when the file holds
 // a locale-style or unsupported value (e.g. "fr → en"). A nil lang means the
-// file leaves it to ~/.cvox.json.
-func languageLabel(lang *string) string {
-	if lang == nil {
-		return "inherited from ~/.cvox.json"
+// file leaves it to ~/.cvox.json, whose language is shown when it sets one.
+func languageLabel(lang *string, parent *config.Partial) string {
+	if lang != nil {
+		return resolvedLabel(*lang)
 	}
-	return resolvedLabel(*lang)
+	if parent != nil && parent.Language != nil {
+		return resolvedLabel(*parent.Language) + " (inherited from ~/.cvox.json)"
+	}
+	return "inherited from ~/.cvox.json"
 }
 
 func resolvedLabel(lang string) string {
@@ -311,7 +350,7 @@ func Init(args []string) error {
 		fmt.Println("cvox: Removed legacy hooks from", localSettingsPath)
 	}
 	fmt.Printf("cvox: Wrote .cvox.json for %s → %s (language: %s, %s)\n",
-		scope, configPath, languageLabel(input.Language), methodLabel(input.TTSEnabled, input.DesktopEnabled, parent))
+		scope, configPath, languageLabel(input.Language, parent), methodLabel(input.TTSEnabled, input.DesktopEnabled, parent))
 	fmt.Println("  Edit it to change the language, messages, or notification method.")
 	return nil
 }
