@@ -62,6 +62,17 @@ func assistantEntry(text string) string {
 	return string(b)
 }
 
+// queuedCommand is a message injected into a running turn. origin nil means no
+// origin field, as a message the user typed mid-turn may look.
+func queuedCommand(origin map[string]any, prompt string) string {
+	a := map[string]any{"type": "queued_command", "prompt": prompt, "commandMode": "prompt"}
+	if origin != nil {
+		a["origin"] = origin
+	}
+	b, _ := json.Marshal(map[string]any{"type": "attachment", "attachment": a})
+	return string(b)
+}
+
 func writeTranscript(t *testing.T, lines ...string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "transcript.jsonl")
@@ -151,6 +162,34 @@ func TestStopMuteReason(t *testing.T) {
 		userPrompt("task_notification", "t2", "<task-notification/>"),
 	)
 
+	// Messages injected mid-turn. Automated ones keep the turn muted; one the
+	// user may have typed (no origin, or an unknown kind) makes it alert.
+	automatedQueued := writeTranscript(t,
+		userPrompt("host_synthetic", "q1", childBrief),
+		queuedCommand(nil, "typed during an earlier turn"),
+		userPrompt("host_synthetic", "q2", "<side-sessions-event>...</side-sessions-event>"),
+		queuedCommand(map[string]any{"kind": "task-notification"}, "<task-notification/>"),
+		queuedCommand(map[string]any{"kind": "peer", "from": "a1"}, "<agent-message/>"),
+		assistantEntry("done"),
+	)
+	userQueued := writeTranscript(t,
+		userPrompt("host_synthetic", "u1", childBrief),
+		queuedCommand(map[string]any{"kind": "task-notification"}, "<task-notification/>"),
+		queuedCommand(nil, "also fix Y"),
+		assistantEntry("done"),
+	)
+	unknownQueued := writeTranscript(t,
+		userPrompt("host_synthetic", "k1", childBrief),
+		queuedCommand(map[string]any{"kind": "some_future_kind"}, "?"),
+	)
+	// A user prompt that merely mentions queued_command is not an attachment.
+	mentionQueued := writeTranscript(t,
+		userPrompt("host_synthetic", "n1", childBrief),
+		userPrompt("human", "n2", `what is "queued_command"?`),
+		userPrompt("task_notification", "n3", "<task-notification/>"),
+		toolResult("n3"),
+	)
+
 	running := json.RawMessage(`[{"id":"a","type":"subagent","status":"running"}]`)
 
 	cases := []struct {
@@ -172,6 +211,11 @@ func TestStopMuteReason(t *testing.T) {
 
 		{"messy child skips bad and huge lines", hookInput{TranscriptPath: messyChild, PromptID: "m2"}, muteReasonChildSession},
 		{"tool_result sharing promptId is skipped", hookInput{TranscriptPath: toolResultFirst, PromptID: "t2"}, muteReasonChildSession},
+
+		{"automated mid-turn messages stay muted", hookInput{TranscriptPath: automatedQueued, PromptID: "q2"}, muteReasonChildSession},
+		{"user mid-turn message alerts", hookInput{TranscriptPath: userQueued, PromptID: "u1"}, ""},
+		{"unknown mid-turn origin alerts", hookInput{TranscriptPath: unknownQueued, PromptID: "k1"}, ""},
+		{"queued_command text in a prompt is ignored", hookInput{TranscriptPath: mentionQueued, PromptID: "n3"}, muteReasonChildSession},
 
 		// Fail open.
 		{"turnOrigin missing on matching prompt", hookInput{TranscriptPath: childSession, PromptID: "c5"}, ""},
