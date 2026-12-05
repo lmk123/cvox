@@ -77,6 +77,17 @@ func legacyLanguage(notification, stop *string) (string, bool) {
 	return "", false
 }
 
+// languageLabel describes the language for init's summary line. It shows the
+// language that actually takes effect, plus the raw value when the file holds
+// a locale-style or unsupported value (e.g. "fr → en").
+func languageLabel(lang string) string {
+	resolved := config.ResolveLanguage(lang)
+	if resolved == lang {
+		return lang
+	}
+	return fmt.Sprintf("%q → %s", lang, resolved)
+}
+
 // methodLabel describes the notification method for init's summary line.
 func methodLabel(tts, desktop *bool) string {
 	t := tts != nil && *tts
@@ -132,6 +143,14 @@ func Init(args []string) error {
 	}
 	configPath := filepath.Join(configDir, ".cvox.json")
 
+	// Init keeps every field of an existing .cvox.json, so a file it cannot
+	// parse (a hand-edit typo, a wrong-typed field) must abort before anything
+	// is written — otherwise it would be silently replaced by defaults.
+	existing, err := config.ReadPartialStrict(configPath)
+	if err != nil {
+		return fmt.Errorf("%w\nRefusing to overwrite it. Please fix it (or remove it) and re-run cvox init", err)
+	}
+
 	// Read the global settings before writing anything so a corrupt
 	// ~/.claude/settings.json aborts up front. Crucially we NEVER write on a
 	// parse error — that would overwrite (and destroy) the user's unrelated
@@ -153,7 +172,7 @@ func Init(args []string) error {
 	// No prompts: keep whatever the existing .cvox.json already says and fill
 	// the rest with defaults (language inferred from the OS).
 	input := projectInput(
-		config.ReadPartial(configPath),
+		existing,
 		defaultProjectName(cwd, home, *global),
 		config.DetectLanguage(),
 	)
@@ -213,7 +232,7 @@ func Init(args []string) error {
 		fmt.Println("cvox: Removed legacy hooks from", localSettingsPath)
 	}
 	fmt.Printf("cvox: Wrote .cvox.json for %s → %s (language: %s, %s)\n",
-		scope, configPath, *input.Language, methodLabel(input.TTSEnabled, input.DesktopEnabled))
+		scope, configPath, languageLabel(*input.Language), methodLabel(input.TTSEnabled, input.DesktopEnabled))
 	fmt.Println("  Edit it to change the language, messages, or notification method.")
 	return nil
 }

@@ -5,6 +5,9 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -122,15 +125,30 @@ type PartialToggle = partialToggle
 // lenient: a missing or unparseable file yields nil (no error), so a corrupt
 // .cvox.json simply doesn't contribute rather than aborting.
 func readPartial(path string) *partial {
-	content, err := os.ReadFile(path)
+	p, err := ReadPartialStrict(path)
 	if err != nil {
 		return nil
 	}
+	return p
+}
+
+// ReadPartialStrict is the strict counterpart of ReadPartial for callers that
+// are about to rewrite the file: a missing file yields (nil, nil), but a file
+// that exists and cannot be read or parsed is an error, so it is never
+// mistaken for "empty" and overwritten.
+func ReadPartialStrict(path string) (*Partial, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
 	var p partial
 	if err := json.Unmarshal(content, &p); err != nil {
-		return nil
+		return nil, fmt.Errorf("%s is not a valid cvox config: %w", path, err)
 	}
-	return &p
+	return &p, nil
 }
 
 // ReadPartial reads and parses a .cvox.json layer, returning a Partial.
@@ -151,6 +169,20 @@ func applyEvent(dst *HookEvent, src *partialEvent) {
 	}
 }
 
+// isBuiltinMessage reports whether msg is exactly one locale's built-in
+// template for the event that field picks out.
+func isBuiltinMessage(msg string, field func(LocaleMessages) string) bool {
+	if msg == "" {
+		return false
+	}
+	for _, m := range Locales {
+		if msg == field(m) {
+			return true
+		}
+	}
+	return false
+}
+
 func apply(c *Config, p *partial) {
 	if p == nil {
 		return
@@ -160,6 +192,16 @@ func apply(c *Config, p *partial) {
 	}
 	if p.Language != nil {
 		c.Language = *p.Language
+		// A parent layer written by an older `cvox init` holds the built-in
+		// templates verbatim (it predates `language`). Let this layer's language
+		// replace them; custom (non-template) messages still win, and this
+		// layer's own messages are applied right below.
+		if isBuiltinMessage(c.Hooks.Notification.Message, func(m LocaleMessages) string { return m.Notification }) {
+			c.Hooks.Notification.Message = ""
+		}
+		if isBuiltinMessage(c.Hooks.Stop.Message, func(m LocaleMessages) string { return m.Stop }) {
+			c.Hooks.Stop.Message = ""
+		}
 	}
 	if p.Hooks != nil {
 		applyEvent(&c.Hooks.Notification, p.Hooks.Notification)

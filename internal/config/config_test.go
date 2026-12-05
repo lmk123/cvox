@@ -324,6 +324,25 @@ func TestLoadLanguage(t *testing.T) {
 			`{"hooks":{"notification":{"message":"global msg"}}}`, `{"language":"ja"}`,
 			"ja", "global msg", ja.Stop,
 		},
+		{
+			// ~/.cvox.json written by an older `cvox init --global` holds the
+			// built-in templates verbatim; a project language replaces them.
+			"legacy global templates yield to project language",
+			`{"hooks":{"notification":{"message":"` + en.Notification + `"},"stop":{"message":"` + en.Stop + `"}}}`,
+			`{"language":"zh-cn"}`,
+			"zh-cn", zh.Notification, zh.Stop,
+		},
+		{
+			"legacy global templates apply without a language below",
+			`{"hooks":{"notification":{"message":"` + zh.Notification + `"},"stop":{"message":"` + zh.Stop + `"}}}`,
+			`{"tts":{"enabled":true}}`,
+			"en", zh.Notification, zh.Stop,
+		},
+		{
+			"project templates win over its own language",
+			"", `{"language":"en","hooks":{"stop":{"message":"` + ja.Stop + `"}}}`,
+			"en", en.Notification, ja.Stop,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -377,5 +396,30 @@ func TestWriteProjectLanguage(t *testing.T) {
 	}
 	if strings.Contains(string(content), `"language"`) {
 		t.Errorf("WriteProject: language should be deleted when nil, got %s", content)
+	}
+}
+
+func TestReadPartialStrict(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".cvox.json")
+
+	if p, err := ReadPartialStrict(path); p != nil || err != nil {
+		t.Errorf("missing file: got (%v, %v), want (nil, nil)", p, err)
+	}
+
+	writeJSON(t, dir, `{"project":"x","language":"ja"}`)
+	p, err := ReadPartialStrict(path)
+	if err != nil || p == nil || p.Language == nil || *p.Language != "ja" {
+		t.Errorf("valid file: got (%v, %v), want language ja", p, err)
+	}
+
+	for _, bad := range []string{`{"project":"x",}`, `{"tts":{"enabled":"yes"}}`} {
+		writeJSON(t, dir, bad)
+		if _, err := ReadPartialStrict(path); err == nil {
+			t.Errorf("ReadPartialStrict(%s): want error, got nil", bad)
+		}
+		if ReadPartial(path) != nil {
+			t.Errorf("ReadPartial(%s): want nil (lenient)", bad)
+		}
 	}
 }

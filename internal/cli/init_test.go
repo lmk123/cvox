@@ -186,3 +186,17 @@ func TestMethodLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestLanguageLabel(t *testing.T) {
+	tests := map[string]string{
+		"en":    "en",
+		"zh-cn": "zh-cn",
+		"zh_CN": `"zh_CN" → zh-cn`,
+		"fr":    `"fr" → en`,
+	}
+	for in, want := range tests {
+		if got := languageLabel(in); got != want {
+			t.Errorf("languageLabel(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
