@@ -116,7 +116,7 @@ Config files are merged with deep merge — you only need to specify the fields 
 
 Messages come from `language` unless you set `hooks.*.message` yourself: a custom message set in any layer wins over `language`. For example, `"language": "zh-cn"` makes the task-completion alert say `Claude Code 任务完成，来自 {project}`. `.cvox.json` files written by older versions of `cvox init` contain the full built-in messages instead of `language`; re-running `cvox init` replaces them with the matching `language` (custom messages are left alone, and so is a built-in message whose alert has a custom message in `~/.cvox.json`, so that alert doesn't change). Until then, such built-in messages in `~/.cvox.json` don't override a project's `language`. If an existing `.cvox.json` isn't valid JSON, `cvox init` stops with an error instead of overwriting it (an empty file, or one holding just `null`, is treated as missing).
 
-`debug` is hand-authored only (`cvox init` never writes it). Turn it on when you need to see which hook fires for a given prompt: every received event is appended to `<project>/.cvox.log`, and events silenced by a built-in mute rule end with `muted=<reason>` (`tool`, `background_tasks` or `child_session`). Add `.cvox.log` to your `.gitignore` so the log isn't accidentally committed.
+`debug` is hand-authored only (`cvox init` never writes it). Turn it on when you need to see which hook fires for a given prompt: every received event is appended to `<project>/.cvox.log`, and events silenced by a built-in mute rule end with `muted=<reason>` (`tool`, `background_tasks`, `child_session` or `session_pending`). Add `.cvox.log` to your `.gitignore` so the log isn't accidentally committed.
 
 ## How It Works
 
@@ -131,6 +131,7 @@ cvox only alerts when Claude is actually waiting on you, so a few events are mut
 - **Auto-approved tools** — Claude Desktop's Preview/Browser tools fire a permission hook but never show a dialog (except `preview_start`), so they don't trigger a permission alert.
 - **Background subagent still running** — when a turn ends while a background subagent is still running, the session will wake itself up when it finishes, so no completion alert is played. Background shell commands don't count, since a dev server or watcher can keep running for the whole session.
 - **Claude Desktop child sessions** — sessions started by another session don't alert when a turn ends unless you sent that turn's message yourself, or typed a message while the turn was running. Turns kicked off by the parent session or by a background-task notification stay quiet; slash commands you type there still alert.
+- **Waiting on a session it just started** — when a turn you didn't start (for example, a parent session woken by a child session's report) ends by starting another local Claude Desktop session in the same project that will wake it when done, no completion alert is played, since the session will pick up again on its own. This keeps a chain of sessions (such as one review round after another) quiet until the last turn, which starts nothing and alerts. Turns you started yourself, or where you typed a message mid-turn, still alert.
 
 Subagents launched with the Agent tool never fire the stop hook, so they never alert. Whenever cvox can't tell for sure (for example, the session transcript can't be read), it alerts as usual.
 
