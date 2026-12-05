@@ -9,7 +9,7 @@ Voice notifications for [Claude Code](https://claude.com/product/claude-code) **
 - Works with **both** the Claude Code CLI and the Claude Desktop app — one setup covers both
 - Cross-platform TTS: macOS (`say`), Linux (`espeak`), Windows (SAPI via PowerShell)
 - Cross-platform desktop notifications: macOS (`osascript`), Linux (`notify-send`), Windows (PowerShell NotifyIcon)
-- Interactive setup: choose language and notification method (voice, desktop, or both); each offers an "Inherit" option to fall back to the parent layer (defaults → `~/.cvox.json`)
+- Zero-question setup: `cvox init` writes a ready-to-use `.cvox.json` with the message language detected from your OS and voice alerts on; re-running it keeps whatever you already set
 - Two hook events: permission prompt and task completion
 - Three-layer config merging: defaults → `~/.cvox.json` → project `.cvox.json`
 - Idempotent installation — safe to run multiple times
@@ -48,6 +48,13 @@ Whether a given project actually speaks is controlled by a `.cvox.json` file:
 - `cvox init --global` writes `.cvox.json` to your **home directory** → every
   project speaks.
 
+`cvox init` asks no questions. A new `.cvox.json` gets the directory name as
+`project`, a `language` detected from your OS (macOS/Windows UI language, else
+`LC_ALL`/`LC_MESSAGES`/`LANG`; `en` if unsupported), and voice alerts on
+(`tts.enabled: true`, `desktop.enabled: false`). If the file already exists,
+every field you set is kept and only missing ones are filled in. Edit the file
+to change the language, the messages, or the notification method.
+
 A project with no `.cvox.json` (neither in its root nor in your home dir) stays
 silent — voice and desktop notifications both default to off.
 
@@ -68,6 +75,7 @@ Create a `.cvox.json` in your project root or home directory (`~/.cvox.json`) to
 ```json
 {
   "project": "my app",
+  "language": "en",
   "hooks": {
     "notification": {
       "enabled": true,
@@ -91,15 +99,18 @@ Create a `.cvox.json` in your project root or home directory (`~/.cvox.json`) to
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `project` | string | directory name | Project name used in `{project}` placeholder |
+| `language` | string | `"en"` | Language of the built-in messages: `en`, `zh-cn`, `ja`, `ko`. Locale-style values such as `zh_CN` or `ja-JP` also work; unsupported values fall back to `en` |
 | `hooks.notification.enabled` | boolean | `true` | Enable alert on permission prompts |
-| `hooks.notification.message` | string | `"Claude Code needs permission, from {project}"` | Message for permission prompt |
+| `hooks.notification.message` | string | built-in message for `language` | Custom message for permission prompt (overrides `language`) |
 | `hooks.stop.enabled` | boolean | `true` | Enable alert on task completion |
-| `hooks.stop.message` | string | `"Claude Code task completed, from {project}"` | Message for task completion |
+| `hooks.stop.message` | string | built-in message for `language` | Custom message for task completion (overrides `language`) |
 | `tts.enabled` | boolean | `false` | Enable/disable TTS voice globally |
 | `desktop.enabled` | boolean | `false` | Enable/disable desktop notifications globally |
 | `debug` | boolean | `false` | When true, `cvox notify` appends each received hook event (event name, tool name, cwd) to `<project>/.cvox.log` for troubleshooting |
 
-Config files are merged with deep merge — you only need to specify the fields you want to override. Both `tts.enabled` and `desktop.enabled` default to `false`, so a project only speaks once a `.cvox.json` turns one of them on (which `cvox init` does for you when you choose a concrete option). When running `cvox init`, both the language and notification method prompts offer an "Inherit" choice that omits the corresponding field from the `.cvox.json`, letting it fall back to the parent layer (defaults → `~/.cvox.json`).
+Config files are merged with deep merge — you only need to specify the fields you want to override; delete a field from a `.cvox.json` to fall back to the parent layer (defaults → `~/.cvox.json`). Both `tts.enabled` and `desktop.enabled` default to `false`, so a project only speaks once a `.cvox.json` turns one of them on (which `cvox init` does for you).
+
+Messages come from `language` unless you set `hooks.*.message` yourself: a message set in any layer wins over `language`. For example, `"language": "zh-cn"` makes the task-completion alert say `Claude Code 任务完成，来自 {project}`. `.cvox.json` files written by older versions of `cvox init` contain the full built-in messages instead of `language`; re-running `cvox init` replaces them with the matching `language` (custom messages are left alone).
 
 `debug` is hand-authored only (`cvox init` never writes it). Turn it on when you need to see which hook fires for a given prompt: every received event is appended to `<project>/.cvox.log`. Add `.cvox.log` to your `.gitignore` so the log isn't accidentally committed.
 

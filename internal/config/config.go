@@ -27,7 +27,11 @@ type Toggle struct {
 // Config is the fully resolved configuration after merging all layers.
 type Config struct {
 	Project string
-	Hooks   struct {
+	// Language picks the built-in message templates (see Locales) for any hook
+	// event whose message is not set explicitly. Always a supported code after
+	// Load (unknown values resolve to DefaultLanguage).
+	Language string
+	Hooks    struct {
 		Notification HookEvent
 		Stop         HookEvent
 	}
@@ -44,21 +48,29 @@ type LocaleMessages struct {
 	Stop         string
 }
 
-// Locales holds the built-in message templates for each supported language.
+// DefaultLanguage is the language used when no layer sets one (or the value
+// set is not supported).
+const DefaultLanguage = "en"
+
+// Locales holds the built-in message templates for each supported language,
+// keyed by the value of the `language` config field.
 var Locales = map[string]LocaleMessages{
-	"en": {Notification: "Claude Code needs permission, from {project}", Stop: "Claude Code task completed, from {project}"},
-	"zh": {Notification: "Claude Code 需要权限，来自 {project}", Stop: "Claude Code 任务完成，来自 {project}"},
-	"ja": {Notification: "Claude Code 権限が必要です、{project} より", Stop: "Claude Code タスクが完了しました、{project} より"},
-	"ko": {Notification: "Claude Code 권한이 필요합니다, {project} 에서", Stop: "Claude Code 작업이 완료되었습니다, {project} 에서"},
+	"en":    {Notification: "Claude Code needs permission, from {project}", Stop: "Claude Code task completed, from {project}"},
+	"zh-cn": {Notification: "Claude Code 需要权限，来自 {project}", Stop: "Claude Code 任务完成，来自 {project}"},
+	"ja":    {Notification: "Claude Code 権限が必要です、{project} より", Stop: "Claude Code タスクが完了しました、{project} より"},
+	"ko":    {Notification: "Claude Code 권한이 필요합니다, {project} 에서", Stop: "Claude Code 작업이 완료되었습니다, {project} 에서"},
 }
 
 // defaults returns a fresh Config with the built-in defaults. tts/desktop both
 // default to OFF: this is the opt-in mechanism — a project with no .cvox.json
-// merges down to silence.
+// merges down to silence. Messages are left empty here and filled from the
+// resolved language at the end of Load, so a `language` set in a higher layer
+// can still change the built-in text.
 func defaults() Config {
 	var c Config
-	c.Hooks.Notification = HookEvent{Enabled: true, Message: Locales["en"].Notification}
-	c.Hooks.Stop = HookEvent{Enabled: true, Message: Locales["en"].Stop}
+	c.Language = DefaultLanguage
+	c.Hooks.Notification = HookEvent{Enabled: true}
+	c.Hooks.Stop = HookEvent{Enabled: true}
 	c.TTS = Toggle{Enabled: false}
 	c.Desktop = Toggle{Enabled: false}
 	c.Debug = false
@@ -70,8 +82,9 @@ func defaults() Config {
 // (replicating the TS deep-merge, where source keys override and missing keys
 // are inherited).
 type partial struct {
-	Project *string `json:"project"`
-	Hooks   *struct {
+	Project  *string `json:"project"`
+	Language *string `json:"language"`
+	Hooks    *struct {
 		Notification *partialEvent `json:"notification"`
 		Stop         *partialEvent `json:"stop"`
 	} `json:"hooks"`
@@ -145,6 +158,9 @@ func apply(c *Config, p *partial) {
 	if p.Project != nil {
 		c.Project = *p.Project
 	}
+	if p.Language != nil {
+		c.Language = *p.Language
+	}
 	if p.Hooks != nil {
 		applyEvent(&c.Hooks.Notification, p.Hooks.Notification)
 		applyEvent(&c.Hooks.Stop, p.Hooks.Stop)
@@ -162,7 +178,9 @@ func apply(c *Config, p *partial) {
 
 // Load resolves the effective config for cwd: defaults → ~/.cvox.json → project
 // .cvox.json. When project is still empty afterward it falls back to the
-// directory name.
+// directory name. The language is then normalized to a supported code, and any
+// hook message not set explicitly by a layer comes from that language's
+// built-in template — so an explicit message always wins over `language`.
 func Load(cwd string) Config {
 	c := defaults()
 
@@ -174,30 +192,23 @@ func Load(cwd string) Config {
 	if c.Project == "" {
 		c.Project = filepath.Base(cwd)
 	}
-	return c
-}
-
-// LoadForInherit resolves the config layers that an "inherit" choice in
-// `cvox init` would fall back to — i.e. everything ABOVE the file init is about
-// to write. For a project init that's defaults → ~/.cvox.json (the project
-// .cvox.json is the file being written, so it's excluded). For --global it's
-// just the defaults (the ~/.cvox.json being written is itself the global layer).
-// This is what the "Inherit (X)" prompt label must reflect, not Load — Load
-// includes the very file init is overwriting, which would show a stale value.
-func LoadForInherit(global bool) Config {
-	c := defaults()
-	if !global {
-		if home, err := os.UserHomeDir(); err == nil {
-			apply(&c, readPartial(filepath.Join(home, ".cvox.json")))
-		}
+	c.Language = ResolveLanguage(c.Language)
+	msgs := Locales[c.Language]
+	if c.Hooks.Notification.Message == "" {
+		c.Hooks.Notification.Message = msgs.Notification
+	}
+	if c.Hooks.Stop.Message == "" {
+		c.Hooks.Stop.Message = msgs.Stop
 	}
 	return c
 }
 
 // ProjectInput is what WriteProject persists into a .cvox.json.
-// Nil fields mean "inherit" — they are not written to the file.
+// Nil fields are not written: any existing value is removed from the file so it
+// falls back to the parent layers.
 type ProjectInput struct {
 	Project         string
+	Language        *string
 	NotificationMsg *string
 	StopMsg         *string
 	TTSEnabled      *bool
@@ -212,11 +223,11 @@ type ProjectInput struct {
 // Nil fields in ProjectInput mean "inherit": any existing value for that field
 // is deleted so it falls back to the parent layers (defaults → ~/.cvox.json),
 // rather than being left behind. Parent objects that become empty as a result
-// (hooks.notification, hooks.stop, hooks, tts, desktop) are pruned so re-running
-// init with "Inherit" leaves a clean file instead of empty `{}` husks.
+// (hooks.notification, hooks.stop, hooks, tts, desktop) are pruned so the file
+// is left clean instead of holding empty `{}` husks.
 //
-// Note the written shape deliberately omits hooks.*.enabled (the messages are
-// the only per-event field init writes), mirroring the original.
+// Note the written shape deliberately omits hooks.*.enabled (the message is the
+// only per-event field WriteProject handles), mirroring the original.
 func WriteProject(dir string, in ProjectInput) error {
 	path := filepath.Join(dir, ".cvox.json")
 
@@ -253,6 +264,11 @@ func WriteProject(dir string, in ProjectInput) error {
 	}
 
 	set("project", in.Project)
+	if in.Language != nil {
+		set("language", *in.Language)
+	} else {
+		del("language")
+	}
 	if in.NotificationMsg != nil {
 		set("hooks.notification.message", *in.NotificationMsg)
 	} else {

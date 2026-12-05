@@ -289,3 +289,93 @@ func TestWriteProjectDeletesInheritedFields(t *testing.T) {
 		t.Error("WriteProject: desktop should be deleted when nil (empty parent pruned)")
 	}
 }
+
+// writeJSON writes content to dir/.cvox.json.
+func writeJSON(t *testing.T, dir, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, ".cvox.json"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadLanguage(t *testing.T) {
+	en, zh, ja := Locales["en"], Locales["zh-cn"], Locales["ja"]
+	tests := []struct {
+		name      string
+		global    string // ~/.cvox.json content, "" = no file
+		project   string // project .cvox.json content, "" = no file
+		wantLang  string
+		wantNotif string
+		wantStop  string
+	}{
+		{"no language defaults to en", "", "", "en", en.Notification, en.Stop},
+		{"project language picks templates", "", `{"language":"zh-cn"}`, "zh-cn", zh.Notification, zh.Stop},
+		{"language is normalized", "", `{"language":"ja_JP"}`, "ja", ja.Notification, ja.Stop},
+		{"unknown language falls back to en", "", `{"language":"fr"}`, "en", en.Notification, en.Stop},
+		{"global language applies", `{"language":"ja"}`, "", "ja", ja.Notification, ja.Stop},
+		{"project language overrides global", `{"language":"ja"}`, `{"language":"zh-cn"}`, "zh-cn", zh.Notification, zh.Stop},
+		{
+			"explicit message wins over language", "",
+			`{"language":"zh-cn","hooks":{"stop":{"message":"done!"}}}`,
+			"zh-cn", zh.Notification, "done!",
+		},
+		{
+			"global message wins over project language",
+			`{"hooks":{"notification":{"message":"global msg"}}}`, `{"language":"ja"}`,
+			"ja", "global msg", ja.Stop,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			projDir := t.TempDir()
+			homeDir := t.TempDir()
+			t.Setenv("HOME", homeDir)
+			t.Setenv("USERPROFILE", homeDir)
+			if tt.global != "" {
+				writeJSON(t, homeDir, tt.global)
+			}
+			if tt.project != "" {
+				writeJSON(t, projDir, tt.project)
+			}
+			cfg := Load(projDir)
+			if cfg.Language != tt.wantLang {
+				t.Errorf("language = %q, want %q", cfg.Language, tt.wantLang)
+			}
+			if cfg.Hooks.Notification.Message != tt.wantNotif {
+				t.Errorf("notification message = %q, want %q", cfg.Hooks.Notification.Message, tt.wantNotif)
+			}
+			if cfg.Hooks.Stop.Message != tt.wantStop {
+				t.Errorf("stop message = %q, want %q", cfg.Hooks.Stop.Message, tt.wantStop)
+			}
+		})
+	}
+}
+
+func TestWriteProjectLanguage(t *testing.T) {
+	tmpDir := t.TempDir()
+	lang := "zh-cn"
+	tts := true
+	if err := WriteProject(tmpDir, ProjectInput{Project: "p", Language: &lang, TTSEnabled: &tts}); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(filepath.Join(tmpDir, ".cvox.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "{\n  \"project\": \"p\",\n  \"language\": \"zh-cn\",\n  \"tts\": {\n    \"enabled\": true\n  }\n}\n"
+	if string(content) != want {
+		t.Errorf("WriteProject content = %q, want %q", content, want)
+	}
+
+	// A nil Language removes the key again.
+	if err := WriteProject(tmpDir, ProjectInput{Project: "p", TTSEnabled: &tts}); err != nil {
+		t.Fatal(err)
+	}
+	content, err = os.ReadFile(filepath.Join(tmpDir, ".cvox.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(content), `"language"`) {
+		t.Errorf("WriteProject: language should be deleted when nil, got %s", content)
+	}
+}

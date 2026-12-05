@@ -2,117 +2,98 @@
 package cli
 
 import (
-	"bufio"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/lmk123/cvox/internal/config"
 	"github.com/lmk123/cvox/internal/hooks"
 	"github.com/lmk123/cvox/internal/settings"
 )
 
-// localeOption pairs a locale code with its display label and numeric key.
-// An empty code means "inherit" (don't set in .cvox.json).
-type localeOption struct {
-	key   string
-	code  string
-	label string
+// ptr returns a pointer to v.
+func ptr[T any](v T) *T {
+	return &v
 }
 
-var localeOptions = []localeOption{
-	{"1", "en", "English"},
-	{"2", "zh", "中文"},
-	{"3", "ja", "日本語"},
-	{"4", "ko", "한국어"},
-	{"5", "", "Inherit"},
-}
-
-// notifyMethodOption pairs a method key with its display label and the
-// tts/desktop flags it sets. Nil flags mean "inherit" (don't set in .cvox.json).
-type notifyMethodOption struct {
-	key     string
-	label   string
-	tts     *bool
-	desktop *bool
-}
-
-var notifyMethodOptions = []notifyMethodOption{
-	{"1", "Voice only", ptr(true), ptr(false)},
-	{"2", "Desktop notification only", ptr(false), ptr(true)},
-	{"3", "Both voice and desktop", ptr(true), ptr(true)},
-	{"4", "Inherit", nil, nil},
-}
-
-// ptr returns a pointer to b.
-func ptr(b bool) *bool {
-	return &b
-}
-
-// boolPtrEqual returns true if both pointers are nil or both point to the same value.
-func boolPtrEqual(a, b *bool) bool {
-	if a == nil && b == nil {
-		return true
+// projectInput decides what `cvox init` writes to .cvox.json, without asking
+// anything. Every field already present in the existing file is kept as is, so
+// re-running init never clobbers hand edits; missing fields get the defaults:
+// project = defaultName, language = detectedLang, voice on, desktop off.
+//
+// Legacy migration: older versions of init wrote the full built-in message
+// templates into hooks.*.message instead of a language. When the file has no
+// language and both messages exactly match one locale's templates, they are
+// dropped in favour of `language: <that locale>`. Custom messages are kept.
+func projectInput(existing *config.Partial, defaultName, detectedLang string) config.ProjectInput {
+	in := config.ProjectInput{
+		Project:        defaultName,
+		Language:       ptr(detectedLang),
+		TTSEnabled:     ptr(true),
+		DesktopEnabled: ptr(false),
 	}
-	if a == nil || b == nil {
-		return false
+	if existing == nil {
+		return in
 	}
-	return *a == *b
-}
-
-// defaultLocaleKey returns the key of the locale option that matches the
-// existing notification message. Returns "1" (English) if no match is found.
-func defaultLocaleKey(p *config.Partial) string {
-	if p == nil || p.Hooks == nil || p.Hooks.Notification == nil || p.Hooks.Notification.Message == nil {
-		return "1" // default to English
+	if existing.Project != nil {
+		in.Project = *existing.Project
 	}
-
-	msg := *p.Hooks.Notification.Message
-	for _, opt := range localeOptions {
-		if opt.code == "" {
-			continue // skip Inherit
+	if existing.Hooks != nil {
+		if existing.Hooks.Notification != nil {
+			in.NotificationMsg = existing.Hooks.Notification.Message
 		}
-		if messages, ok := config.Locales[opt.code]; ok && msg == messages.Notification {
-			return opt.key
+		if existing.Hooks.Stop != nil {
+			in.StopMsg = existing.Hooks.Stop.Message
 		}
 	}
-	return "1" // default to English if no match
+	if existing.Language != nil {
+		in.Language = existing.Language
+	} else if code, ok := legacyLanguage(in.NotificationMsg, in.StopMsg); ok {
+		in.Language = ptr(code)
+		in.NotificationMsg = nil
+		in.StopMsg = nil
+	}
+	if existing.TTS != nil && existing.TTS.Enabled != nil {
+		in.TTSEnabled = existing.TTS.Enabled
+	}
+	if existing.Desktop != nil && existing.Desktop.Enabled != nil {
+		in.DesktopEnabled = existing.Desktop.Enabled
+	}
+	return in
 }
 
-// defaultMethodKey returns the key of the notify method option that matches
-// the existing tts/desktop flags. Returns "1" (Voice only) if no match is found.
-func defaultMethodKey(p *config.Partial) string {
-	if p == nil {
-		return "1" // default to Voice only
+// legacyLanguage reports which locale's built-in templates the two messages
+// are, if both are set and match the same locale exactly.
+func legacyLanguage(notification, stop *string) (string, bool) {
+	if notification == nil || stop == nil {
+		return "", false
 	}
-
-	var tts, desktop *bool
-	if p.TTS != nil {
-		tts = p.TTS.Enabled
-	}
-	if p.Desktop != nil {
-		desktop = p.Desktop.Enabled
-	}
-
-	// If both fields are missing (nil), treat as default (Voice only)
-	// rather than matching the Inherit option (which also has both nil).
-	// Inherit is the last option in notifyMethodOptions, so "last match wins"
-	// would incorrectly select it if we didn't handle this case explicitly.
-	if tts == nil && desktop == nil {
-		return "1"
-	}
-
-	for _, opt := range notifyMethodOptions {
-		if boolPtrEqual(tts, opt.tts) && boolPtrEqual(desktop, opt.desktop) {
-			return opt.key
+	for code, msgs := range config.Locales {
+		if *notification == msgs.Notification && *stop == msgs.Stop {
+			return code, true
 		}
 	}
-	return "1" // default to Voice only if no match
+	return "", false
 }
 
-// defaultProjectName picks the default project name shown in the init prompt.
+// methodLabel describes the notification method for init's summary line.
+func methodLabel(tts, desktop *bool) string {
+	t := tts != nil && *tts
+	d := desktop != nil && *desktop
+	switch {
+	case t && d:
+		return "voice + desktop"
+	case t:
+		return "voice"
+	case d:
+		return "desktop"
+	default:
+		return "silent"
+	}
+}
+
+// defaultProjectName picks the project name init writes for a new .cvox.json.
 // For --global the config and hooks live in the home directory, so the name
 // should match the home dir's base (typically the username) rather than the
 // current directory.
@@ -145,25 +126,16 @@ func Init(args []string) error {
 		}
 	}
 
-	// Calculate configDir early so we can read the target .cvox.json
-	// to determine default prompt values.
 	configDir := cwd
 	if *global {
 		configDir = home
 	}
 	configPath := filepath.Join(configDir, ".cvox.json")
-	existingConfig := config.ReadPartial(configPath)
 
-	defaultName := defaultProjectName(cwd, home, *global)
-	// If existing config has a project value, use it as the default.
-	if existingConfig != nil && existingConfig.Project != nil {
-		defaultName = *existingConfig.Project
-	}
-
-	// Read the global settings up front (before prompting) so a corrupt
-	// ~/.claude/settings.json aborts immediately rather than after the user has
-	// answered every question. Crucially we NEVER write on a parse error — that
-	// would overwrite (and destroy) the user's unrelated Claude config.
+	// Read the global settings before writing anything so a corrupt
+	// ~/.claude/settings.json aborts up front. Crucially we NEVER write on a
+	// parse error — that would overwrite (and destroy) the user's unrelated
+	// Claude config.
 	settingsPath, err := settings.GetSettingsPath(true, "")
 	if err != nil {
 		return err
@@ -178,123 +150,13 @@ func Init(args []string) error {
 		return err
 	}
 
-	// Interactive prompts.
-	r := bufio.NewReader(os.Stdin)
-
-	// Question 1: project name.
-	fmt.Printf("Project name (default: %s): ", defaultName)
-	nameAnswer, _ := r.ReadString('\n')
-	projectName := strings.TrimSpace(nameAnswer)
-	if projectName == "" {
-		projectName = defaultName
-	}
-
-	// Question 2: language.
-	// Load the parent layers (everything above the file we're about to write) so
-	// the "Inherit (X)" label shows the value an inherit choice would fall back
-	// to — not the value in the file we're overwriting.
-	inheritConfig := config.LoadForInherit(*global)
-	inheritedLocale := "en" // default
-	if inheritConfig.Hooks.Notification.Message != "" {
-		// Detect the inherited locale by matching its notification message
-		// against the built-in templates (best-effort: a hand-edited custom
-		// message won't match and falls back to English for display only).
-		for code, msgs := range config.Locales {
-			if inheritConfig.Hooks.Notification.Message == msgs.Notification {
-				inheritedLocale = code
-				break
-			}
-		}
-	}
-	inheritedLabel := ""
-	for _, opt := range localeOptions {
-		if opt.code == inheritedLocale {
-			inheritedLabel = opt.label
-			break
-		}
-	}
-
-	// Determine the default option from existing config.
-	defaultLocaleKey := defaultLocaleKey(existingConfig)
-
-	fmt.Println("Voice language:")
-	for _, opt := range localeOptions {
-		defaultMark := ""
-		if opt.key == defaultLocaleKey {
-			defaultMark = " (default)"
-		}
-		label := opt.label
-		if opt.code == "" && inheritedLabel != "" {
-			label = fmt.Sprintf("%s (%s)", opt.label, inheritedLabel)
-		}
-		fmt.Printf("  %s. %s%s\n", opt.key, label, defaultMark)
-	}
-	fmt.Printf("Select language [%s]: ", defaultLocaleKey)
-	localeAnswer, _ := r.ReadString('\n')
-	// Initialize with the default option, then override if user provides input.
-	selected := localeOptions[0]
-	for _, opt := range localeOptions {
-		if opt.key == defaultLocaleKey {
-			selected = opt
-			break
-		}
-	}
-	if strings.TrimSpace(localeAnswer) != "" {
-		for _, opt := range localeOptions {
-			if strings.TrimSpace(localeAnswer) == opt.key {
-				selected = opt
-				break
-			}
-		}
-	}
-	// messages is only consumed when a concrete locale is chosen; for Inherit
-	// (empty code) the message fields are left nil and never read.
-	messages := config.Locales[selected.code]
-
-	// Question 3: notification method.
-	// Show the method an inherit choice would fall back to.
-	inheritedMethodLabel := "None (silent)"
-	if inheritConfig.TTS.Enabled && inheritConfig.Desktop.Enabled {
-		inheritedMethodLabel = "Both voice and desktop"
-	} else if inheritConfig.Desktop.Enabled {
-		inheritedMethodLabel = "Desktop notification only"
-	} else if inheritConfig.TTS.Enabled {
-		inheritedMethodLabel = "Voice only"
-	}
-
-	// Determine the default option from existing config.
-	defaultMethodKey := defaultMethodKey(existingConfig)
-
-	fmt.Println("Notification method:")
-	for _, opt := range notifyMethodOptions {
-		defaultMark := ""
-		if opt.key == defaultMethodKey {
-			defaultMark = " (default)"
-		}
-		label := opt.label
-		if opt.tts == nil && opt.desktop == nil {
-			label = fmt.Sprintf("%s (%s)", opt.label, inheritedMethodLabel)
-		}
-		fmt.Printf("  %s. %s%s\n", opt.key, label, defaultMark)
-	}
-	fmt.Printf("Select method [%s]: ", defaultMethodKey)
-	methodAnswer, _ := r.ReadString('\n')
-	// Initialize with the default option, then override if user provides input.
-	selectedMethod := notifyMethodOptions[0]
-	for _, opt := range notifyMethodOptions {
-		if opt.key == defaultMethodKey {
-			selectedMethod = opt
-			break
-		}
-	}
-	if strings.TrimSpace(methodAnswer) != "" {
-		for _, opt := range notifyMethodOptions {
-			if strings.TrimSpace(methodAnswer) == opt.key {
-				selectedMethod = opt
-				break
-			}
-		}
-	}
+	// No prompts: keep whatever the existing .cvox.json already says and fill
+	// the rest with defaults (language inferred from the OS).
+	input := projectInput(
+		config.ReadPartial(configPath),
+		defaultProjectName(cwd, home, *global),
+		config.DetectLanguage(),
+	)
 
 	// Inject hooks. Hooks are always written to the global ~/.claude/settings.json
 	// because it is machine-level; a single install covers every project and every
@@ -336,26 +198,13 @@ func Init(args []string) error {
 		}
 	}
 
-	// Convert selected values to pointers for ProjectInput.
-	// Nil means "inherit" (don't write to .cvox.json).
-	var notificationMsg, stopMsg *string
-	if selected.code != "" {
-		notificationMsg = &messages.Notification
-		stopMsg = &messages.Stop
-	}
-	if err := config.WriteProject(configDir, config.ProjectInput{
-		Project:         projectName,
-		NotificationMsg: notificationMsg,
-		StopMsg:         stopMsg,
-		TTSEnabled:      selectedMethod.tts,
-		DesktopEnabled:  selectedMethod.desktop,
-	}); err != nil {
+	if err := config.WriteProject(configDir, input); err != nil {
 		return err
 	}
 
 	scope := "all projects"
 	if !*global {
-		scope = projectName
+		scope = input.Project
 	}
 	fmt.Println("cvox: Hooks installed globally →", settingsPath)
 	fmt.Println("  - Notify on permission prompt")
@@ -363,7 +212,8 @@ func Init(args []string) error {
 	if hadLocalHook {
 		fmt.Println("cvox: Removed legacy hooks from", localSettingsPath)
 	}
-	fmt.Printf("cvox: Generated .cvox.json for %s → %s/.cvox.json (%s, %s)\n",
-		scope, configDir, selected.label, selectedMethod.label)
+	fmt.Printf("cvox: Wrote .cvox.json for %s → %s (language: %s, %s)\n",
+		scope, configPath, *input.Language, methodLabel(input.TTSEnabled, input.DesktopEnabled))
+	fmt.Println("  Edit it to change the language, messages, or notification method.")
 	return nil
 }

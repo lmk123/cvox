@@ -51,7 +51,7 @@ node scripts/probe-toggle.cjs status           # 查看当前装了几个探针 
 
 CLI 是单个 Go 二进制，有三个核心命令：
 
-- `cvox init [--global]` — 将 hooks 注入到全局 `~/.claude/settings.json`（始终是全局的，见关键设计），交互式选择语言和通知方式；`--global` 仅决定 `.cvox.json` 的写入位置（家目录 vs 项目根目录）
+- `cvox init [--global]` — 将 hooks 注入到全局 `~/.claude/settings.json`（始终是全局的，见关键设计），不做任何询问，直接用默认值写 `.cvox.json`（语言从系统推断）；`--global` 仅决定 `.cvox.json` 的写入位置（家目录 vs 项目根目录）
 - `cvox notify` — 由 hooks 调用，读取 stdin JSON 事件并触发 TTS 语音和/或桌面通知
 - `cvox remove [--global]` — 默认删除项目的 `.cvox.json`；如果用户用的是项目级 `cvox init`（无全局配置），这会让项目静音；如果用户用的是 `cvox init --global`（有全局 `~/.cvox.json`），删除项目配置不会让项目静音（全局配置仍生效）。`--global` 完全卸载（删除全局 hooks + `~/.cvox.json`）
 
@@ -59,11 +59,12 @@ CLI 是单个 Go 二进制，有三个核心命令：
 
 - `main.go` — CLI 入口：子命令分发和 --version
 - `internal/cli/` — 命令实现
-  - `init.go` — Hook 安装逻辑：hooks 始终写入全局 `~/.claude/settings.json`，深度合并以避免覆盖已有配置；`--global` 仅决定 `.cvox.json` 位置（家目录 vs 项目根目录）；懒清理旧的项目级 `settings.local.json` hooks；交互式选择语言和通知方式（语音/桌面/两者）。两个提示都额外提供「Inherit」选项（列在末尾、非默认）：选中即不写入对应字段，回退到父层。提示里 `Inherit (X)` 的 X 由 `config.LoadForInherit(global)` 计算 —— 只看父层（非 global=默认值+`~/.cvox.json`，global=仅默认值），不含正要被覆盖的目标文件
+  - `init.go` — Hook 安装逻辑：hooks 始终写入全局 `~/.claude/settings.json`，深度合并以避免覆盖已有配置；`--global` 仅决定 `.cvox.json` 位置（家目录 vs 项目根目录）；懒清理旧的项目级 `settings.local.json` hooks；不交互，由纯函数 `projectInput` 决定写入内容：已有 `.cvox.json` 的字段逐个保留，缺失字段补默认值（`project`=目录名/家目录名、`language`=`config.DetectLanguage()`、`tts.enabled: true`、`desktop.enabled: false`）。旧版迁移：文件没有 `language` 且两条 `hooks.*.message` 恰好等于某语言的内置模板时，删掉这两条消息并改写为对应的 `language`；自定义消息不动
   - `notify.go` — 事件处理、TTS 调用、桌面通知调用；包含内置静音名单 `MUTED_NOTIFICATION_TOOLS`（见关键设计）。opt-in 通过配置默认值实现，`notify` 本身不包含"文件存在"检查。当 `cfg.Debug` 为 true 时，`writeDebugLog` 把事件（`hook_event_name`/`tool_name`/`cwd` 三个已解析字段）追加写入 `<cwd>/.cvox.log`（best-effort，失败只写 stderr）
   - `remove.go` — 移除逻辑：默认删除项目 `.cvox.json` + 清理旧的项目 cvox hooks，不触碰全局 hooks；`--global` 删除全局 hooks + `~/.cvox.json`
 - `internal/hooks/` — Hook 定义（`hooks.go`）：权限提示只挂载 PermissionRequest（matcher `""`）— CLI 和 Desktop 权限对话框都触发 PermissionRequest；CLI 额外触发 Notification（matcher `permission_prompt`）而 Desktop 不触发，所以已弃用以避免 CLI 双响；stop 对应任务完成
-- `internal/config/` — 三层配置合并（`config.go`）：默认值 → `~/.cvox.json` → 项目 `.cvox.json`；`tts.enabled`/`desktop.enabled` 默认为 `false`（见关键设计"通过默认值 opt-in"）；顶层 `debug`（扁平布尔，非 `debug.enabled`）默认 `false`，仅 notify 路径读取，`init`/`WriteProject` 不写入（手动编辑）。`Load` 合并全部三层；`LoadForInherit(global)` 只合并父层（非 global=默认值+`~/.cvox.json`，global=仅默认值），供 init 的「Inherit (X)」提示展示继承值用。`WriteProject` 的 `ProjectInput` 字段是指针类型，nil 表示「继承」—— 会删除已有 key 并清理空对象
+- `internal/config/` — 三层配置合并（`config.go`）：默认值 → `~/.cvox.json` → 项目 `.cvox.json`；顶层 `language`（默认 `en`，支持 `en`/`zh-cn`/`ja`/`ko`，即 `Locales` 的 key）决定内置消息文字，见关键设计「消息由 language 决定」；`tts.enabled`/`desktop.enabled` 默认为 `false`（见关键设计"通过默认值 opt-in"）；顶层 `debug`（扁平布尔，非 `debug.enabled`）默认 `false`，仅 notify 路径读取，`init`/`WriteProject` 不写入（手动编辑）。`Load` 合并全部三层。`WriteProject` 的 `ProjectInput` 字段（除 `Project`）是指针类型，nil 表示「继承」—— 会删除已有 key 并清理空对象
+  - `language.go` — `ResolveLanguage`（归一化：小写、`_`→`-`、去掉 `.UTF-8`/`@xxx` 后缀，先精确匹配再按主语言匹配，所有中文变体→`zh-cn`，不支持的回退 `en`）；`DetectLanguage` 只给 init 用（notify 路径不调用，避免每次通知跑子进程）：macOS 读 `defaults read -g AppleLanguages` 取第一个受支持项，Windows 读 `(Get-UICulture).Name`，都失败时按 `LC_ALL` → `LC_MESSAGES` → `LANG` 取第一个已设置的值（跳过 `C`/`POSIX`）
 - `internal/settings/` — Claude settings.json 读写（`settings.go`）：`Read` 区分"文件缺失"（ENOENT → 返回 `{}`，正常首次运行）vs"文件存在但不可读/JSON 损坏/根不是对象"（抛出 `SettingsParseError`，从不返回 `{}`）— 这防止"空对象覆盖用户配置"；`Write` 是原子的（写 `.tmp` 然后 `rename`）以防止半损坏文件（见关键设计"永不覆盖损坏的 settings.json"）
 - `internal/notify/` — 平台特定的通知实现
   - `tts.go` — TTS 引擎检测和命令构建（`say`/`espeak`/SAPI PowerShell）
@@ -75,7 +76,8 @@ CLI 是单个 Go 二进制，有三个核心命令：
 
 - **Hooks 始终是全局的**：Hooks 始终写入 `~/.claude/settings.json`（机器级别），而不是项目的 `.claude/settings.local.json`。原因：`settings.local.json` 被 git 忽略，而 `git worktree` 只检出跟踪的文件，所以写入那里的 hooks 会在新 worktree 中丢失。全局安装一次即可覆盖所有项目和所有 worktree；"哪个项目说话"由提交的 `.cvox.json` 控制（它会随 worktree 一起移动）。`init` 懒清理旧的项目级 hooks 以避免主检出中的"全局 + 本地"双响。
 - **永不覆盖损坏的 settings.json**：升级 hooks 到全局安装后，写入目标从项目级 `settings.local.json` 改为机器级共享的 `~/.claude/settings.json`（包含用户的权限/环境/模型/其他 hooks）。所有写入路径都先 `Read` 再整体 `Write`，所以如果 `Read` 把"文件存在但 JSON 损坏"吞成 `{}`，就会用只包含 cvox hooks 的对象覆盖用户的整个全局配置。防御：`Read` 只对 ENOENT 返回 `{}`；损坏/不可读/根不是对象都抛出 `SettingsParseError`。命令捕获此错误 — `init` 在交互提示前读取全局设置，损坏时打印路径 + 消息并以退出码 1 退出（不交互，不写入）；`remove --global` 在损坏时也中止。项目级 `settings.local.json` 懒清理是尽力而为：损坏只跳过 + 警告，不阻塞主流程。结合原子 `Write`，确保用户的 settings.json 永不被损坏。
-- **通过默认值 opt-in**：`DEFAULT_CONFIG` 中 `tts.enabled`/`desktop.enabled` 都默认为 `false`。没有 `.cvox.json` 的项目合并后两者都为 false，`speak`/`desktopNotify` 中的早期返回（通过 `dispatch`）→ 静音。`init` 的默认选项（English + Voice only）会显式写入 `tts.enabled: true`，所以一路回车的项目正常说话。`init` 另提供「Inherit」选项（非默认）：选中即不写入对应字段，回退到父层。`WriteProject` 的 `ProjectInput` 字段是指针类型（`*string`/`*bool`），nil 表示「继承」—— 此时 `WriteProject` 会删除文件中已有的该字段，并清理因删除而变空的父对象（`hooks.notification`/`hooks.stop`/`hooks`/`tts`/`desktop`），确保重跑 init 选 Inherit 能真正生效。注意：手写的、存在但缺少 `tts` 的最小 `.cvox.json` 会静音（无写入 = 无声音）。
+- **通过默认值 opt-in**：`DEFAULT_CONFIG` 中 `tts.enabled`/`desktop.enabled` 都默认为 `false`。没有 `.cvox.json` 的项目合并后两者都为 false，`speak`/`desktopNotify` 中的早期返回（通过 `dispatch`）→ 静音。`init` 不交互，新文件默认写入 `tts.enabled: true`（Voice only），所以 init 过的项目正常说话；重跑 init 逐字段保留已有值，不会把用户改成桌面通知或静音的设置改回来。想回退到父层就手动删掉对应字段。`WriteProject` 的 `ProjectInput` 字段是指针类型（`*string`/`*bool`），nil 表示「继承」—— 此时 `WriteProject` 会删除文件中已有的该字段，并清理因删除而变空的父对象（`hooks.notification`/`hooks.stop`/`hooks`/`tts`/`desktop`）。注意：手写的、存在但缺少 `tts` 的最小 `.cvox.json` 会静音（无写入 = 无声音）。
+- **消息由 language 决定**：`init` 只写 `language`，不再把整句消息模板写进 `.cvox.json`。`defaults()` 不预填 `Message`，`Load` 合并完三层后才用 `Locales[ResolveLanguage(language)]` 填充仍为空的消息，所以任一层显式写的 `hooks.*.message` 都优先于 `language`（包括全局的自定义消息优先于项目的 `language`），而高层的 `language` 能改变低层未自定义的内置文字。默认语言由 init 时的系统语言推断并写入文件，内置默认值固定为 `en`。
 - **跨平台 TTS**：macOS `say` / Linux `espeak` / Windows SAPI via PowerShell
 - **跨平台桌面通知**：macOS `osascript` / Linux `notify-send` / Windows PowerShell NotifyIcon
 - **配置消息支持 `{project}` 占位符**
