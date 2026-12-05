@@ -69,7 +69,7 @@ CLI 是单个 Go 二进制，有三个核心命令：
   - `tts.go` — TTS 引擎检测和命令构建（`say`/`espeak`/SAPI PowerShell）
   - `desktop.go` — 桌面通知命令构建（`osascript`/`notify-send`/PowerShell NotifyIcon）
   - `mute.go` — 通知路径的内置静音名单（`MUTED_NOTIFICATION_TOOLS`），glob 模式匹配（仅 `*` 特殊，`!` 前缀否定，后匹配项胜出）
-  - `stopmute.go` — Stop 路径的内置静音规则（`stopMuteReason`）：`background_tasks` 有 running 的后台 subagent，或 Desktop 子会话的非 human 轮次（读 transcript 判定），见关键设计
+  - `stopmute.go` — Stop 路径的内置静音规则（`stopMuteReason`）：`background_tasks` 有 running 的后台 subagent，或 Desktop 子会话里由已知自动来源（`host_synthetic`/`task_notification`）发起的轮次（读 transcript 判定），见关键设计
   - `notify.go` — 事件处理编排：stdin 读取、事件映射、静音检查（`muteReasonFor` 汇总通知/Stop 两条路径的静音原因）、语音+桌面通知的并发分发
 
 ### 关键设计决策
@@ -88,6 +88,7 @@ CLI 是单个 Go 二进制，有三个核心命令：
   - **全部 fail-open**：`turnOrigin` 是未文档化的内部字段，所以 transcript 读不到、字段缺失、JSON 坏、找不到对应条目、`turnOrigin` 是没见过的值都按照常提醒处理。`Run` 解码 stdin 时容忍 `json.UnmarshalTypeError`（Go 仍会填好其他字段），某个字段类型不对只让用到它的规则失效，不会丢掉整个事件。
   - **性能**：`bufio.Reader.ReadBytes` 流式读（不用 `bufio.Scanner`，避免含图片的超长行超出 token 上限）；不含 `"user"` 字节的行不做 JSON 解码；主会话读到首条 prompt 即返回；子会话找到匹配 `prompt_id` 的条目即返回，且只解码含该 prompt_id 的行。仅当本次会提醒（stop 开启且 TTS/桌面任一开启）或 `debug` 开启时才评估，静音项目不读 transcript。
   - 未核实：Desktop 本地子会话运行时是否出现在父会话的 `background_tasks` 里。
+  - 未核实：以 fork 方式（带父会话上下文）开出的子会话，transcript 是否会复制父会话历史。如果会，第一条真实 prompt 就是父会话的 `human`，这个子会话会被当成主会话、照常提醒（fail-open，只是多响）。本机现有的子会话 transcript 第一条真实 prompt 都是 `host_synthetic`。
 - **Hook 安装使用 marker 子字符串实现幂等性**
 - **Go 特定**：settings 读写使用 `github.com/tidwall/gjson`/`sjson`/`pretty` 来逐字节保留用户的 settings.json 键顺序和未知字段，只编辑 `hooks` 键。这避免了标准库 `map[string]any` 在 JSON 序列化时按字母顺序重排键的行为，这会产生嘈杂的 diff。
 

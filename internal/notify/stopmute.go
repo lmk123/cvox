@@ -47,7 +47,7 @@ func stopMuteReason(input hookInput) string {
 	if input.TranscriptPath == "" || input.PromptID == "" {
 		return ""
 	}
-	if isChildSessionNonHumanTurn(input.TranscriptPath, input.PromptID) {
+	if isChildSessionAutomatedTurn(input.TranscriptPath, input.PromptID) {
 		return muteReasonChildSession
 	}
 	return ""
@@ -121,11 +121,12 @@ var automatedTurnOrigins = map[string]bool{
 	"task_notification": true,
 }
 
-// isChildSessionNonHumanTurn streams the transcript and reports whether it
-// belongs to a Desktop child session whose turn promptID was not started by a
-// human. Main sessions stop reading at their first user prompt, near the top
-// of the file; only child sessions scan on for the matching prompt.
-func isChildSessionNonHumanTurn(path, promptID string) bool {
+// isChildSessionAutomatedTurn streams the transcript and reports whether it
+// belongs to a Desktop child session whose turn promptID came from a known
+// automated origin (automatedTurnOrigins). Main sessions stop reading at their
+// first user prompt, near the top of the file; only child sessions scan on for
+// the matching prompt.
+func isChildSessionAutomatedTurn(path, promptID string) bool {
 	f, err := os.Open(path)
 	if err != nil {
 		return false
