@@ -15,7 +15,7 @@ func TestWriteDebugLog(t *testing.T) {
 		HookEventName: "PermissionRequest",
 		Cwd:           "/original/path", // input.Cwd is ignored; resolved cwd param is logged
 		ToolName:      "Bash",
-	})
+	}, "")
 
 	content, err := os.ReadFile(logPath)
 	if err != nil {
@@ -23,6 +23,9 @@ func TestWriteDebugLog(t *testing.T) {
 	}
 	got := string(content)
 	// Verify the resolved cwd (tmpDir) is logged, not input.Cwd.
+	if strings.Contains(got, "muted=") {
+		t.Errorf("writeDebugLog: unmuted event should not log muted=: %q", got)
+	}
 	for _, want := range []string{"PermissionRequest", "tool=Bash", "cwd=" + tmpDir} {
 		if !strings.Contains(got, want) {
 			t.Errorf("writeDebugLog: log %q missing %q", got, want)
@@ -33,12 +36,15 @@ func TestWriteDebugLog(t *testing.T) {
 	}
 
 	// A second event should append, not overwrite.
-	writeDebugLog(tmpDir, hookInput{HookEventName: "Stop", Cwd: ""})
+	writeDebugLog(tmpDir, hookInput{HookEventName: "Stop", Cwd: ""}, "child_session")
 	content, err = os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got = string(content)
+	if !strings.Contains(got, "Stop tool= cwd="+tmpDir+" muted=child_session\n") {
+		t.Errorf("writeDebugLog: expected muted reason on Stop line, got %q", got)
+	}
 	if !strings.Contains(got, "PermissionRequest") || !strings.Contains(got, "Stop") {
 		t.Errorf("writeDebugLog: expected both events appended, got %q", got)
 	}

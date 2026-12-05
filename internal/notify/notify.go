@@ -29,9 +29,14 @@ func (s *startable) run() {
 
 // hookInput is the subset of the hook stdin payload cvox cares about.
 type hookInput struct {
-	HookEventName string `json:"hook_event_name"`
-	Cwd           string `json:"cwd"`
-	ToolName      string `json:"tool_name"`
+	HookEventName  string `json:"hook_event_name"`
+	Cwd            string `json:"cwd"`
+	ToolName       string `json:"tool_name"`
+	TranscriptPath string `json:"transcript_path"`
+	PromptID       string `json:"prompt_id"`
+	// BackgroundTasks stays raw and is decoded by hasRunningBackgroundTask, so
+	// an unexpected shape can't break decoding of the whole payload.
+	BackgroundTasks json.RawMessage `json:"background_tasks"`
 }
 
 // eventKey maps a hook event name to the config section it drives, or "" if the
@@ -81,31 +86,32 @@ func Run(r io.Reader, cwdFallback string, stdinIsTTY bool) error {
 	}
 	cfg := config.Load(cwd)
 
+	key := eventKey(input.HookEventName)
+
+	var event config.HookEvent
+	switch key {
+	case "notification":
+		event = cfg.Hooks.Notification
+	case "stop":
+		event = cfg.Hooks.Stop
+	}
+	wouldAlert := event.Enabled && (cfg.TTS.Enabled || cfg.Desktop.Enabled)
+
+	// Built-in mute rules. Evaluated only when they matter (an alert would
+	// fire, or debug mode wants to log the reason) so a silent project never
+	// reads the transcript.
+	muteReason := ""
+	if wouldAlert || cfg.Debug {
+		muteReason = muteReasonFor(key, input)
+	}
+
 	// In debug mode, log every received event (including ones cvox ignores or
 	// mutes below) so users can see which hook fired for a given prompt.
 	if cfg.Debug {
-		writeDebugLog(cwd, input)
+		writeDebugLog(cwd, input, muteReason)
 	}
 
-	key := eventKey(input.HookEventName)
-	if key == "" {
-		return nil
-	}
-
-	// Some tools (e.g. Claude Desktop's Preview tools) fire a PermissionRequest
-	// hook but are auto-approved without ever prompting the user. Stay silent
-	// for those to avoid spurious notification sounds.
-	if key == "notification" && input.ToolName != "" && IsToolMuted(input.ToolName) {
-		return nil
-	}
-
-	var event config.HookEvent
-	if key == "notification" {
-		event = cfg.Hooks.Notification
-	} else {
-		event = cfg.Hooks.Stop
-	}
-	if !event.Enabled {
+	if key == "" || muteReason != "" || !event.Enabled {
 		return nil
 	}
 
@@ -117,9 +123,10 @@ func Run(r io.Reader, cwdFallback string, stdinIsTTY bool) error {
 
 // writeDebugLog appends a single line describing the received event to
 // <cwd>/.cvox.log. It records only the fields cvox parses (hook_event_name,
-// tool_name, cwd), mirroring probe.cjs's compact mode. Best-effort: any error
-// is written to stderr and never aborts notification handling.
-func writeDebugLog(cwd string, input hookInput) {
+// tool_name, cwd), mirroring probe.cjs's compact mode, plus `muted=<reason>`
+// when a built-in mute rule silenced the event. Best-effort: any error is
+// written to stderr and never aborts notification handling.
+func writeDebugLog(cwd string, input hookInput, muteReason string) {
 	path := filepath.Join(cwd, ".cvox.log")
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -129,10 +136,31 @@ func writeDebugLog(cwd string, input hookInput) {
 	defer f.Close()
 
 	line := "[" + time.Now().Format("15:04:05") + "] " +
-		input.HookEventName + " tool=" + input.ToolName + " cwd=" + cwd + "\n"
+		input.HookEventName + " tool=" + input.ToolName + " cwd=" + cwd
+	if muteReason != "" {
+		line += " muted=" + muteReason
+	}
+	line += "\n"
 	if _, err := f.WriteString(line); err != nil {
 		os.Stderr.WriteString("cvox: " + err.Error() + "\n")
 	}
+}
+
+// muteReasonFor returns why the event for key should stay silent under the
+// built-in mute rules, or "" to alert.
+func muteReasonFor(key string, input hookInput) string {
+	switch key {
+	case "notification":
+		// Some tools (e.g. Claude Desktop's Preview tools) fire a
+		// PermissionRequest hook but are auto-approved without ever prompting
+		// the user. Stay silent for those to avoid spurious notification sounds.
+		if input.ToolName != "" && IsToolMuted(input.ToolName) {
+			return "tool"
+		}
+	case "stop":
+		return stopMuteReason(input)
+	}
+	return ""
 }
 
 // dispatch fires the voice and desktop notifications concurrently (so the

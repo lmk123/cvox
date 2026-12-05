@@ -1,0 +1,271 @@
+package notify
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Transcript line builders mirroring the real Claude Code JSONL shapes.
+
+func userPrompt(origin, promptID, text string) string {
+	b, _ := json.Marshal(map[string]any{
+		"type":       "user",
+		"turnOrigin": origin,
+		"promptId":   promptID,
+		"message":    map[string]any{"role": "user", "content": text},
+	})
+	return string(b)
+}
+
+func userPromptBlocks(origin, promptID, text string) string {
+	b, _ := json.Marshal(map[string]any{
+		"type":       "user",
+		"turnOrigin": origin,
+		"promptId":   promptID,
+		"message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "text", "text": text},
+		}},
+	})
+	return string(b)
+}
+
+func toolResult(promptID string) string {
+	b, _ := json.Marshal(map[string]any{
+		"type":     "user",
+		"promptId": promptID,
+		"message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+		}},
+	})
+	return string(b)
+}
+
+func metaEntry(origin, promptID string) string {
+	b, _ := json.Marshal(map[string]any{
+		"type":       "user",
+		"isMeta":     true,
+		"turnOrigin": origin,
+		"promptId":   promptID,
+		"message":    map[string]any{"role": "user", "content": "<local-command-caveat>"},
+	})
+	return string(b)
+}
+
+func assistantEntry(text string) string {
+	b, _ := json.Marshal(map[string]any{
+		"type":    "assistant",
+		"message": map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": text}}},
+	})
+	return string(b)
+}
+
+func writeTranscript(t *testing.T, lines ...string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "transcript.jsonl")
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+const childBrief = "<system-reminder>...</system-reminder>\nBackground (from the session that started this one): do X"
+
+func TestHasRunningBackgroundTask(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"missing", "", false},
+		{"null", "null", false},
+		{"empty array", "[]", false},
+		{"running shell", `[{"id":"b1","type":"shell","status":"running","command":"sleep 60"}]`, true},
+		{"completed only", `[{"id":"b1","status":"completed"},{"id":"b2","status":"failed"}]`, false},
+		{"one running among done", `[{"id":"b1","status":"completed"},{"id":"b2","status":"running"}]`, true},
+		{"wrong shape object", `{"status":"running"}`, false},
+		{"wrong shape string", `"running"`, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := hasRunningBackgroundTask(json.RawMessage(c.raw)); got != c.want {
+				t.Errorf("hasRunningBackgroundTask(%s) = %v, want %v", c.raw, got, c.want)
+			}
+		})
+	}
+}
+
+func TestStopMuteReason(t *testing.T) {
+	// A main session: first prompt typed by the user, later woken by a task
+	// notification. Even the task-notification turn must alert.
+	mainSession := writeTranscript(t,
+		`{"type":"permission-mode","permissionMode":"default"}`,
+		metaEntry("", "p1"),
+		userPrompt("human", "p1", "fix the bug"),
+		assistantEntry("on it"),
+		toolResult("p1"),
+		userPrompt("task_notification", "p2", "<task-notification>done</task-notification>"),
+		assistantEntry("all done"),
+	)
+
+	// A Desktop child session: the brief is host_synthetic, then a human
+	// follow-up, then a host-injected side-session event.
+	childSession := writeTranscript(t,
+		`{"type":"permission-mode","permissionMode":"plan"}`,
+		metaEntry("", "c1"),
+		userPromptBlocks("host_synthetic", "c1", childBrief),
+		toolResult("c1"),
+		assistantEntry("done with the brief"),
+		userPrompt("human", "c2", "also update the docs"),
+		toolResult("c2"),
+		assistantEntry("docs updated"),
+		userPrompt("host_synthetic", "c3", "<side-sessions-event>...</side-sessions-event>"),
+		userPrompt("task_notification", "c4", "<task-notification>done</task-notification>"),
+		userPrompt("", "c5", "entry without turnOrigin"),
+	)
+
+	// A child session whose transcript also contains broken lines and a
+	// huge (> bufio default buffer) assistant line before the matching prompt.
+	huge := assistantEntry(strings.Repeat("x", 300*1024))
+	messyChild := writeTranscript(t,
+		`not json at all`,
+		userPrompt("host_synthetic", "m1", childBrief),
+		huge,
+		`{"type":"user", broken`,
+		userPrompt("task_notification", "m2", "<task-notification/>"),
+	)
+
+	// A tool_result entry that shares the matching promptId must not be taken
+	// for the prompt itself (it carries no turnOrigin).
+	toolResultFirst := writeTranscript(t,
+		userPrompt("host_synthetic", "t1", childBrief),
+		toolResult("t2"),
+		userPrompt("task_notification", "t2", "<task-notification/>"),
+	)
+
+	running := json.RawMessage(`[{"id":"b","type":"shell","status":"running"}]`)
+
+	cases := []struct {
+		name  string
+		input hookInput
+		want  string
+	}{
+		{"background task running beats everything", hookInput{BackgroundTasks: running, TranscriptPath: mainSession, PromptID: "p1"}, muteReasonBackgroundTasks},
+		{"background tasks all completed", hookInput{BackgroundTasks: json.RawMessage(`[{"status":"completed"}]`), TranscriptPath: mainSession, PromptID: "p1"}, ""},
+
+		{"main session human turn", hookInput{TranscriptPath: mainSession, PromptID: "p1"}, ""},
+		{"main session task-notification turn", hookInput{TranscriptPath: mainSession, PromptID: "p2"}, ""},
+
+		{"child session first (brief) turn", hookInput{TranscriptPath: childSession, PromptID: "c1"}, muteReasonChildSession},
+		{"child session human turn", hookInput{TranscriptPath: childSession, PromptID: "c2"}, ""},
+		{"child session host-injected event turn", hookInput{TranscriptPath: childSession, PromptID: "c3"}, muteReasonChildSession},
+		{"child session task-notification turn", hookInput{TranscriptPath: childSession, PromptID: "c4"}, muteReasonChildSession},
+
+		{"messy child skips bad and huge lines", hookInput{TranscriptPath: messyChild, PromptID: "m2"}, muteReasonChildSession},
+		{"tool_result sharing promptId is skipped", hookInput{TranscriptPath: toolResultFirst, PromptID: "t2"}, muteReasonChildSession},
+
+		// Fail open.
+		{"turnOrigin missing on matching prompt", hookInput{TranscriptPath: childSession, PromptID: "c5"}, ""},
+		{"no matching prompt", hookInput{TranscriptPath: childSession, PromptID: "nope"}, ""},
+		{"prompt_id missing", hookInput{TranscriptPath: childSession}, ""},
+		{"transcript_path missing", hookInput{PromptID: "c4"}, ""},
+		{"transcript unreadable", hookInput{TranscriptPath: filepath.Join(t.TempDir(), "missing.jsonl"), PromptID: "c4"}, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := stopMuteReason(c.input); got != c.want {
+				t.Errorf("stopMuteReason() = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestStopMuteReasonFirstPromptMissingOrigin(t *testing.T) {
+	// A transcript whose first real prompt lacks turnOrigin (older Claude Code)
+	// is treated as a main session.
+	p := writeTranscript(t,
+		userPrompt("", "x1", "hello"),
+		userPrompt("task_notification", "x2", "<task-notification/>"),
+	)
+	if got := stopMuteReason(hookInput{TranscriptPath: p, PromptID: "x2"}); got != "" {
+		t.Errorf("stopMuteReason() = %q, want \"\"", got)
+	}
+}
+
+func TestRunStopMuteDebugLog(t *testing.T) {
+	// End-to-end through Run with debug on and both outputs off: nothing is
+	// spoken, and the log carries the mute reason.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	proj := t.TempDir()
+	if err := os.WriteFile(filepath.Join(proj, ".cvox.json"), []byte(`{"debug":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	transcript := writeTranscript(t,
+		userPrompt("host_synthetic", "c1", childBrief),
+		userPrompt("task_notification", "c2", "<task-notification/>"),
+	)
+
+	payload := func(fields map[string]any) string {
+		fields["hook_event_name"] = "Stop"
+		fields["cwd"] = proj
+		b, _ := json.Marshal(fields)
+		return string(b)
+	}
+	payloads := []string{
+		payload(map[string]any{"background_tasks": []any{map[string]any{"status": "running"}}}),
+		payload(map[string]any{"transcript_path": transcript, "prompt_id": "c2", "background_tasks": []any{}}),
+		payload(map[string]any{"transcript_path": transcript, "prompt_id": "missing"}),
+	}
+	for _, p := range payloads {
+		if err := Run(strings.NewReader(p), proj, false); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	}
+
+	content, err := os.ReadFile(filepath.Join(proj, ".cvox.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(content)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 log lines, got %d: %q", len(lines), content)
+	}
+	if !strings.HasSuffix(lines[0], " muted=background_tasks") {
+		t.Errorf("line 1 = %q, want muted=background_tasks", lines[0])
+	}
+	if !strings.HasSuffix(lines[1], " muted=child_session") {
+		t.Errorf("line 2 = %q, want muted=child_session", lines[1])
+	}
+	if strings.Contains(lines[2], "muted=") {
+		t.Errorf("line 3 = %q, want no mute reason", lines[2])
+	}
+}
+
+// BenchmarkChildSessionScan measures a worst-case scan: a ~6 MB child-session
+// transcript with no matching prompt, so every line is read.
+func BenchmarkChildSessionScan(b *testing.B) {
+	lines := []string{userPrompt("host_synthetic", "c1", childBrief)}
+	for i := 0; i < 1200; i++ {
+		switch i % 6 {
+		case 0:
+			lines = append(lines, toolResult("c1"))
+		case 1:
+			lines = append(lines, assistantEntry(strings.Repeat("y", 20*1024)))
+		default:
+			lines = append(lines, assistantEntry(strings.Repeat("z", 2*1024)))
+		}
+	}
+	lines = append(lines, assistantEntry(strings.Repeat("x", 225*1024)))
+	p := filepath.Join(b.TempDir(), "big.jsonl")
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		isChildSessionNonHumanTurn(p, "nomatch")
+	}
+}
