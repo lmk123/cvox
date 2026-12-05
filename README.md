@@ -49,14 +49,15 @@ Whether a given project actually speaks is controlled by a `.cvox.json` file:
   project speaks.
 
 `cvox init` asks no questions. A new `.cvox.json` gets the directory name as
-`project`, a `language` detected from your OS (macOS/Windows UI language, else
+`project`, a `language` (the one your `~/.cvox.json` already uses, if any;
+otherwise detected from your OS: macOS/Windows UI language, else
 `LC_ALL`/`LC_MESSAGES`/`LANG`; `en` if unsupported), and voice alerts on
 (`tts.enabled: true`, `desktop.enabled: false`). If the file already exists,
 every field you set is kept and only missing ones are filled in — except that a
 project `.cvox.json` keeps leaving out the language and notification-method
 fields your `~/.cvox.json` sets, so it goes on inheriting them (a missing
-`project` is always filled with the directory name). Edit the file to change the language, the messages, or
-the notification method.
+`project` is always filled with the directory name). Edit the file to change
+the language, the messages, or the notification method.
 
 A project with no `.cvox.json` (neither in its root nor in your home dir) stays
 silent — voice and desktop notifications both default to off.

@@ -214,8 +214,21 @@ func TestProjectInputInheritsFromParent(t *testing.T) {
 	}{
 		{
 			// A new file is committed and may run where ~/.cvox.json doesn't
-			// exist, so it always gets every default.
-			name: "new file ignores parent", existing: nil, parent: parent,
+			// exist, so it always gets every field; its language follows the
+			// parent's, while the notification method is the default.
+			name: "new file writes every field, language from parent", existing: nil, parent: parent,
+			want: config.ProjectInput{Project: "dir", Language: ptr("ko"), TTSEnabled: ptr(true), DesktopEnabled: ptr(false)},
+		},
+		{
+			name: "new file takes the language of legacy parent templates", existing: nil, parent: legacyParent,
+			want: config.ProjectInput{Project: "dir", Language: ptr("zh-cn"), TTSEnabled: ptr(true), DesktopEnabled: ptr(false)},
+		},
+		{
+			name: "new file normalizes the parent language", existing: nil, parent: &config.Partial{Language: ptr("ja_JP.UTF-8")},
+			want: config.ProjectInput{Project: "dir", Language: ptr("ja"), TTSEnabled: ptr(true), DesktopEnabled: ptr(false)},
+		},
+		{
+			name: "new file detects language when parent has only custom messages", existing: nil, parent: customParent,
 			want: config.ProjectInput{Project: "dir", Language: ptr("ja"), TTSEnabled: ptr(true), DesktopEnabled: ptr(false)},
 		},
 		{
@@ -294,6 +307,12 @@ func TestMethodLabelInherited(t *testing.T) {
 	if got, want := languageLabel(ptr("en"), &config.Partial{Language: ptr("ja")}), "en"; got != want {
 		t.Errorf("languageLabel(en, ja) = %q, want %q", got, want)
 	}
+	legacy := &config.Partial{Hooks: &config.PartialHooks{
+		Stop: &config.PartialEvent{Message: ptr(config.Locales["ko"].Stop)},
+	}}
+	if got, want := languageLabel(nil, legacy), "ko (inherited from ~/.cvox.json)"; got != want {
+		t.Errorf("languageLabel(nil, legacy ko) = %q, want %q", got, want)
+	}
 }
 
 func TestLanguageLabel(t *testing.T) {
@@ -325,6 +344,7 @@ func TestProjectInputDetectsLanguageOnlyWhenNeeded(t *testing.T) {
 		want     bool
 	}{
 		{name: "new file", existing: nil, want: true},
+		{name: "new file with parent language", existing: nil, parent: &config.Partial{Language: ptr("ko")}, want: false},
 		{name: "existing file without language", existing: &config.Partial{}, want: true},
 		{name: "existing language", existing: &config.Partial{Language: ptr("ko")}, want: false},
 		{name: "legacy templates", existing: &config.Partial{Hooks: legacy}, want: false},

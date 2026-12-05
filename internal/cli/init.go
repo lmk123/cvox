@@ -30,8 +30,10 @@ func ptr[T any](v T) *T {
 // versions wrote an "Inherit" choice, and how a user falls back to the parent
 // by deleting a field. `project` is the exception: it is always filled with
 // defaultName, because the parent's project names the home directory (it is
-// what `cvox init --global` writes), not this project. A brand-new file always gets every default, since it is
-// committed and travels to machines that have no ~/.cvox.json.
+// what `cvox init --global` writes), not this project. A brand-new file always
+// gets every field written, since it is committed and travels to machines that
+// have no ~/.cvox.json; its language is the parent's when parent sets one (the
+// user already chose it), and the OS-detected one otherwise.
 //
 // Legacy migration: older versions of init wrote the full built-in message
 // templates into hooks.*.message instead of a language. When the file has no
@@ -45,12 +47,16 @@ func projectInput(existing, parent *config.Partial, defaultName string, detectLa
 		TTSEnabled:     ptr(true),
 		DesktopEnabled: ptr(false),
 	}
-	if existing == nil {
-		in.Language = ptr(detectLang())
-		return in
-	}
 	if parent == nil {
 		parent = &config.Partial{}
+	}
+	if existing == nil {
+		if code, ok := parentLanguage(parent); ok {
+			in.Language = ptr(config.ResolveLanguage(code))
+		} else {
+			in.Language = ptr(detectLang())
+		}
+		return in
 	}
 	if existing.Project != nil {
 		in.Project = *existing.Project
@@ -75,7 +81,7 @@ func projectInput(existing, parent *config.Partial, defaultName string, detectLa
 		if !hasCustomMessage(parentStop(parent), stopTemplate) {
 			in.StopMsg = nil
 		}
-	} else if !parentSetsLanguage(parent) {
+	} else if _, ok := parentLanguage(parent); !ok {
 		in.Language = ptr(detectLang())
 	}
 	if existing.TTS != nil && existing.TTS.Enabled != nil {
@@ -91,25 +97,31 @@ func projectInput(existing, parent *config.Partial, defaultName string, detectLa
 	return in
 }
 
-// parentSetsLanguage reports whether the parent layer decides the language of
-// the built-in messages: it sets `language`, or (written by an older init) it
-// holds a built-in template verbatim, which a project `language` would replace.
-func parentSetsLanguage(p *config.Partial) bool {
+// parentLanguage reports the language the parent layer gives the built-in
+// messages: its `language`, or (written by an older init) the locale of a
+// built-in template it holds verbatim, which a project `language` would
+// replace. ok is false when the parent decides no language.
+func parentLanguage(p *config.Partial) (code string, ok bool) {
+	if p == nil {
+		return "", false
+	}
 	if p.Language != nil {
-		return true
+		return *p.Language, true
 	}
 	if p.Hooks == nil {
-		return false
+		return "", false
 	}
-	for _, m := range config.Locales {
+	for code, m := range config.Locales {
 		if p.Hooks.Notification != nil && p.Hooks.Notification.Message != nil && *p.Hooks.Notification.Message == m.Notification {
-			return true
-		}
-		if p.Hooks.Stop != nil && p.Hooks.Stop.Message != nil && *p.Hooks.Stop.Message == m.Stop {
-			return true
+			return code, true
 		}
 	}
-	return false
+	for code, m := range config.Locales {
+		if p.Hooks.Stop != nil && p.Hooks.Stop.Message != nil && *p.Hooks.Stop.Message == m.Stop {
+			return code, true
+		}
+	}
+	return "", false
 }
 
 func parentNotification(p *config.Partial) *config.PartialEvent {
@@ -162,13 +174,14 @@ func legacyLanguage(notification, stop *string) (string, bool) {
 // languageLabel describes the language for init's summary line. It shows the
 // language that actually takes effect, plus the raw value when the file holds
 // a locale-style or unsupported value (e.g. "fr → en"). A nil lang means the
-// file leaves it to ~/.cvox.json, whose language is shown when it sets one.
+// file leaves it to ~/.cvox.json, whose language is shown when it sets one
+// (directly or through legacy built-in templates).
 func languageLabel(lang *string, parent *config.Partial) string {
 	if lang != nil {
 		return resolvedLabel(*lang)
 	}
-	if parent != nil && parent.Language != nil {
-		return resolvedLabel(*parent.Language) + " (inherited from ~/.cvox.json)"
+	if code, ok := parentLanguage(parent); ok {
+		return resolvedLabel(code) + " (inherited from ~/.cvox.json)"
 	}
 	return "inherited from ~/.cvox.json"
 }
