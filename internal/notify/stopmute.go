@@ -30,8 +30,9 @@ import (
 //     message the user may have typed mid-turn (a queued_command attachment
 //     not from a known automated source) alerts too.
 //  3. In any session, a turn from a known automated origin (with no user
-//     message mid-turn, as in 2) that successfully started a Claude Desktop
-//     session with wake_when_done: the new session will wake this one when
+//     message mid-turn, as in 2) that successfully started a local Claude
+//     Desktop session in this project with wake_when_done: the new session will
+//     wake this one when
 //     its turn ends, so the user isn't needed yet. This is a parent session
 //     driving a chain of child sessions (e.g. one review round after another):
 //     each report wakes it, it starts the next round and stops. The turn that
@@ -198,9 +199,12 @@ func isStartSessionTool(name string) bool {
 // wakingStartSessionIDs returns the tool_use ids of the start_session calls in
 // an assistant line that asked to be woken when the new session's turn ends
 // (input.wake_when_done == true). Only "assistant" entries count: other entry
-// types (such as api-request-blob) repeat tool_use blocks. A cloud start
-// (input.target == "cloud") doesn't count either: the app ignores
-// wake_when_done there and a cloud session never wakes the one that started it.
+// types (such as api-request-blob) repeat tool_use blocks. Only a plain local
+// start in this project counts: target absent or "local", and no cwd, host or
+// preset. A cloud session never wakes the one that started it, and the app
+// doesn't wake it either for a session whose folder was never opened in Claude
+// Desktop, which a start in another folder, on an SSH host or from a saved
+// environment may be. cvox can't tell, so those starts fail open.
 func wakingStartSessionIDs(line []byte) [][]byte {
 	var e struct {
 		Type    string `json:"type"`
@@ -224,8 +228,16 @@ func wakingStartSessionIDs(line []byte) [][]byte {
 		var in struct {
 			WakeWhenDone bool   `json:"wake_when_done"`
 			Target       string `json:"target"`
+			Cwd          string `json:"cwd"`
+			Host         string `json:"host"`
+			Preset       string `json:"preset"`
 		}
-		if json.Unmarshal(b.Input, &in) == nil && in.WakeWhenDone && in.Target != "cloud" {
+		if json.Unmarshal(b.Input, &in) != nil || !in.WakeWhenDone {
+			continue
+		}
+		localHere := (in.Target == "" || in.Target == "local") &&
+			in.Cwd == "" && in.Host == "" && in.Preset == ""
+		if localHere {
 			ids = append(ids, []byte(b.ID))
 		}
 	}

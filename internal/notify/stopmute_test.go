@@ -386,6 +386,26 @@ func TestStopMuteReasonSessionPending(t *testing.T) {
 			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_w1","name":"mcp__ccd_session__start_session","input":{"initiation":"user_asked","target":"cloud","wake_when_done":true}}]}}`,
 			toolResultFor("w1", "toolu_w1", startedText, false),
 		}, ""},
+		{"start in another folder may never wake the parent", []string{
+			woken,
+			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_w1","name":"mcp__ccd_session__start_session","input":{"initiation":"user_asked","cwd":"~/other-repo","wake_when_done":true}}]}}`,
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
+		{"start on an SSH host", []string{
+			woken,
+			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_w1","name":"mcp__ccd_session__start_session","input":{"initiation":"user_asked","target":"ssh","host":"devbox","wake_when_done":true}}]}}`,
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
+		{"start from a saved environment", []string{
+			woken,
+			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_w1","name":"mcp__ccd_session__start_session","input":{"initiation":"user_asked","preset":"staging","wake_when_done":true}}]}}`,
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
+		{"unknown target", []string{
+			woken,
+			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_w1","name":"mcp__ccd_session__start_session","input":{"initiation":"user_asked","target":"some_future_target","wake_when_done":true}}]}}`,
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
 		{"tool_use only in an api-request-blob entry", []string{
 			woken,
 			toolUseLine("api-request-blob", "toolu_w1", "mcp__ccd_session__start_session", true),
