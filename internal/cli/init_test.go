@@ -138,7 +138,7 @@ func TestProjectInput(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := projectInput(tt.existing, "dir", "ja")
+			got := projectInput(tt.existing, nil, "dir", "ja")
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("projectInput() = %s, want %s", formatInput(got), formatInput(tt.want))
 			}
@@ -181,9 +181,91 @@ func TestMethodLabel(t *testing.T) {
 		{nil, nil, "silent"},
 	}
 	for _, tt := range tests {
-		if got := methodLabel(tt.tts, tt.desktop); got != tt.want {
+		if got := methodLabel(tt.tts, tt.desktop, nil); got != tt.want {
 			t.Errorf("methodLabel(%s) = %q, want %q", formatInput(config.ProjectInput{TTSEnabled: tt.tts, DesktopEnabled: tt.desktop}), got, tt.want)
 		}
+	}
+}
+
+func TestProjectInputInheritsFromParent(t *testing.T) {
+	zh := config.Locales["zh-cn"]
+	parent := &config.Partial{
+		Language: ptr("ko"),
+		TTS:      &config.PartialToggle{Enabled: ptr(false)},
+		Desktop:  &config.PartialToggle{Enabled: ptr(true)},
+	}
+	legacyParent := &config.Partial{
+		Hooks: &config.PartialHooks{
+			Notification: &config.PartialEvent{Message: ptr(zh.Notification)},
+			Stop:         &config.PartialEvent{Message: ptr(zh.Stop)},
+		},
+	}
+	customParent := &config.Partial{
+		Hooks: &config.PartialHooks{Notification: &config.PartialEvent{Message: ptr("custom")}},
+	}
+	tests := []struct {
+		name     string
+		existing *config.Partial
+		parent   *config.Partial
+		want     config.ProjectInput
+	}{
+		{
+			// A new file is committed and may run where ~/.cvox.json doesn't
+			// exist, so it always gets every default.
+			name: "new file ignores parent", existing: nil, parent: parent,
+			want: config.ProjectInput{Project: "dir", Language: ptr("ja"), TTSEnabled: ptr(true), DesktopEnabled: ptr(false)},
+		},
+		{
+			name: "fields left out of an existing file keep inheriting", existing: &config.Partial{Project: ptr("p")}, parent: parent,
+			want: config.ProjectInput{Project: "p"},
+		},
+		{
+			name:     "fields the file sets win over parent",
+			existing: &config.Partial{Language: ptr("en"), TTS: &config.PartialToggle{Enabled: ptr(true)}},
+			parent:   parent,
+			want:     config.ProjectInput{Project: "dir", Language: ptr("en"), TTSEnabled: ptr(true)},
+		},
+		{
+			name: "fields parent doesn't set are filled", existing: &config.Partial{}, parent: &config.Partial{Language: ptr("ko")},
+			want: config.ProjectInput{Project: "dir", TTSEnabled: ptr(true), DesktopEnabled: ptr(false)},
+		},
+		{
+			name: "legacy parent templates count as a language", existing: &config.Partial{}, parent: legacyParent,
+			want: config.ProjectInput{Project: "dir", TTSEnabled: ptr(true), DesktopEnabled: ptr(false)},
+		},
+		{
+			name: "custom parent message is not a language", existing: &config.Partial{}, parent: customParent,
+			want: config.ProjectInput{Project: "dir", Language: ptr("ja"), TTSEnabled: ptr(true), DesktopEnabled: ptr(false)},
+		},
+		{
+			name: "own legacy templates still migrate", parent: parent,
+			existing: &config.Partial{Hooks: legacyParent.Hooks},
+			want:     config.ProjectInput{Project: "dir", Language: ptr("zh-cn")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := projectInput(tt.existing, tt.parent, "dir", "ja")
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("projectInput() = %s, want %s", formatInput(got), formatInput(tt.want))
+			}
+		})
+	}
+}
+
+func TestMethodLabelInherited(t *testing.T) {
+	parent := &config.Partial{
+		TTS:     &config.PartialToggle{Enabled: ptr(false)},
+		Desktop: &config.PartialToggle{Enabled: ptr(true)},
+	}
+	if got, want := methodLabel(nil, nil, parent), "desktop (inherited from ~/.cvox.json)"; got != want {
+		t.Errorf("methodLabel = %q, want %q", got, want)
+	}
+	if got, want := methodLabel(ptr(true), nil, parent), "voice + desktop (partly inherited from ~/.cvox.json)"; got != want {
+		t.Errorf("methodLabel = %q, want %q", got, want)
+	}
+	if got, want := languageLabel(nil), "inherited from ~/.cvox.json"; got != want {
+		t.Errorf("languageLabel(nil) = %q, want %q", got, want)
 	}
 }
 
@@ -195,7 +277,7 @@ func TestLanguageLabel(t *testing.T) {
 		"fr":    `"fr" → en`,
 	}
 	for in, want := range tests {
-		if got := languageLabel(in); got != want {
+		if got := languageLabel(&in); got != want {
 			t.Errorf("languageLabel(%q) = %q, want %q", in, got, want)
 		}
 	}

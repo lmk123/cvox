@@ -122,7 +122,7 @@ func parseAppleLanguages(out string) []string {
 // runProbeCmd runs a language probe command with a short timeout so a hung
 // helper can't stall `cvox init`.
 func runProbeCmd(name string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, name, args...).Output()
 	return string(out), err
