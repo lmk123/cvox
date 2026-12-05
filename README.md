@@ -114,8 +114,8 @@ Config files are merged with deep merge — you only need to specify the fields 
 cvox only alerts when Claude is actually waiting on you, so a few events are muted out of the box (not configurable):
 
 - **Auto-approved tools** — Claude Desktop's Preview/Browser tools fire a permission hook but never show a dialog (except `preview_start`), so they don't trigger a permission alert.
-- **Background work still running** — when a turn ends while background tasks (a background subagent, a background shell command, ...) are still running, the session will wake itself up when they finish, so no completion alert is played.
-- **Claude Desktop child sessions** — sessions started by another session don't alert when a turn ends unless you sent that turn's message yourself. Turns kicked off by the parent session or by a background-task notification stay quiet.
+- **Background subagent still running** — when a turn ends while a background subagent is still running, the session will wake itself up when it finishes, so no completion alert is played. Background shell commands don't count, since a dev server or watcher can keep running for the whole session.
+- **Claude Desktop child sessions** — sessions started by another session don't alert when a turn ends unless you sent that turn's message yourself. Turns kicked off by the parent session or by a background-task notification stay quiet; slash commands you type there still alert.
 
 Subagents launched with the Agent tool never fire the stop hook, so they never alert. Whenever cvox can't tell for sure (for example, the session transcript can't be read), it alerts as usual.
 

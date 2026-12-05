@@ -69,7 +69,7 @@ CLI 是单个 Go 二进制，有三个核心命令：
   - `tts.go` — TTS 引擎检测和命令构建（`say`/`espeak`/SAPI PowerShell）
   - `desktop.go` — 桌面通知命令构建（`osascript`/`notify-send`/PowerShell NotifyIcon）
   - `mute.go` — 通知路径的内置静音名单（`MUTED_NOTIFICATION_TOOLS`），glob 模式匹配（仅 `*` 特殊，`!` 前缀否定，后匹配项胜出）
-  - `stopmute.go` — Stop 路径的内置静音规则（`stopMuteReason`）：`background_tasks` 有 running 条目，或 Desktop 子会话的非 human 轮次（读 transcript 判定），见关键设计
+  - `stopmute.go` — Stop 路径的内置静音规则（`stopMuteReason`）：`background_tasks` 有 running 的后台 subagent，或 Desktop 子会话的非 human 轮次（读 transcript 判定），见关键设计
   - `notify.go` — 事件处理编排：stdin 读取、事件映射、静音检查（`muteReasonFor` 汇总通知/Stop 两条路径的静音原因）、语音+桌面通知的并发分发
 
 ### 关键设计决策
@@ -82,10 +82,10 @@ CLI 是单个 Go 二进制，有三个核心命令：
 - **配置消息支持 `{project}` 占位符**
 - **内置静音名单**（`mute.go`）：`PermissionRequest` hook 在工具"进入权限流程"时触发，早于实际对话框出现。Claude Desktop 的 Preview 工具会被自动批准、从不显示对话框，但 hook 仍然触发，导致多余语音。hook 输入没有字段能区分"真实确认 vs 自动批准"（只有 `tool_name`/`tool_input`/`permission_suggestions`，且 `permission_suggestions` 存在与否与对话框出现不相关，甚至会反转），所以通过 `tool_name` 匹配名单静音。语法：单数组，仅 `*` 通配符，`!` 前缀否定，后项覆盖前项（镜像 Claude Code 权限规则）。当前覆盖 `mcp__Claude_Preview__*` 和 `mcp__Claude_Browser__*`（同一套 Preview 工具在新旧 MCP server 名下的两个命名空间），并各自否定 `preview_start`（该工具在 Claude Desktop 确实显示确认对话框，被通配符错误静音）。如果其他 Preview 工具也显示对话框，添加 `"!mcp__Claude_Browser__preview_xxx"` 允许它们。仅影响通知（权限）路径，不影响 stop。对用户透明，不暴露为配置选项。
 - **Stop 内置静音**（`stopmute.go`）：Stop 只在会话真正在等用户时才提醒，以下两种情况静音（仅 Stop 路径，不影响 PermissionRequest；内置、不暴露配置）：
-  1. Stop 输入的 `background_tasks` 里有 `status == "running"` 的条目 —— 会话只是暂停，后台任务（后台 subagent、后台 shell）结束后会自动唤醒它（官方文档描述的就是这个用途）。`background_tasks` 在 `hookInput` 里保持 `json.RawMessage`，单独解码，形状不对只会让这条规则失效，不会让整个 payload 解码失败。
-  2. 当前会话是 Claude Desktop 开出的子会话，且本轮不是用户亲手发起的。Desktop 子会话的 Stop 输入没有任何标记（无 `agent_id`），只能读 `transcript_path`：第一条「真实 user prompt」（`type == "user"`、非 `isMeta`、`message.content` 不含 `tool_result` 块）的 `turnOrigin == "host_synthetic"` 即子会话（正文以 `<system-reminder>` 开头，不可靠，所以不看正文）；本轮来源用 Stop 的 `prompt_id` 匹配条目 `promptId` 得到的真实 prompt 的 `turnOrigin`：`human` 照常提醒，其他非空值（`host_synthetic` 子会话事件、`task_notification` 等）静音。
+  1. Stop 输入的 `background_tasks` 里有 `type == "subagent"` 且 `status == "running"` 的条目 —— 会话只是暂停，后台 subagent 结束后会自动唤醒它（官方文档描述的就是这个用途）。后台 shell（`type == "shell"`）和未知类型不算：dev server、watch 进程这类后台命令会一直 running 到会话结束，按它们静音会让之后每次 Stop 都没声音，所以失败放行。`background_tasks` 在 `hookInput` 里保持 `json.RawMessage`，单独解码，形状不对只会让这条规则失效，不会让整个 payload 解码失败。
+  2. 当前会话是 Claude Desktop 开出的子会话，且本轮不是用户亲手发起的。Desktop 子会话的 Stop 输入没有任何标记（无 `agent_id`），只能读 `transcript_path`：第一条「真实 user prompt」（`type == "user"`、非 `isMeta`、`message.content` 不含 `tool_result` 块）的 `turnOrigin == "host_synthetic"` 即子会话（正文以 `<system-reminder>` 开头，不可靠，所以不看正文）；本轮来源用 Stop 的 `prompt_id` 匹配条目 `promptId` 得到的真实 prompt 的 `turnOrigin`：只有已知的自动来源（`host_synthetic` 子会话事件、`task_notification`）静音；`human`、`sdk`（在 Claude Desktop 里手打的斜杠命令就是这个值）以及任何未知值都照常提醒。
   - 子 agent（Agent 工具）结束只触发 `SubagentStop` 不触发 `Stop`，cvox 没挂 SubagentStop，无需处理。主会话被 task-notification / 子会话消息唤醒后停下的那一轮照常提醒（主会话首条 prompt 是 `human`）。
-  - **全部 fail-open**：`turnOrigin` 是未文档化的内部字段，所以 transcript 读不到、字段缺失、JSON 坏、找不到对应条目都按照常提醒处理。
+  - **全部 fail-open**：`turnOrigin` 是未文档化的内部字段，所以 transcript 读不到、字段缺失、JSON 坏、找不到对应条目、`turnOrigin` 是没见过的值都按照常提醒处理。`Run` 解码 stdin 时容忍 `json.UnmarshalTypeError`（Go 仍会填好其他字段），某个字段类型不对只让用到它的规则失效，不会丢掉整个事件。
   - **性能**：`bufio.Reader.ReadBytes` 流式读（不用 `bufio.Scanner`，避免含图片的超长行超出 token 上限）；不含 `"user"` 字节的行不做 JSON 解码；主会话读到首条 prompt 即返回；子会话找到匹配 `prompt_id` 的条目即返回，且只解码含该 prompt_id 的行。仅当本次会提醒（stop 开启且 TTS/桌面任一开启）或 `debug` 开启时才评估，静音项目不读 transcript。
   - 未核实：Desktop 本地子会话运行时是否出现在父会话的 `background_tasks` 里。
 - **Hook 安装使用 marker 子字符串实现幂等性**

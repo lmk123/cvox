@@ -4,6 +4,7 @@ package notify
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -74,7 +75,12 @@ func Run(r io.Reader, cwdFallback string, stdinIsTTY bool) error {
 
 	var input hookInput
 	if err := json.Unmarshal(raw, &input); err != nil {
-		return nil // malformed payload: stay silent, like the TS try/catch
+		// A field with an unexpected type still leaves every other field
+		// decoded; only the rule that needs the bad field loses its input.
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &typeErr) {
+			return nil // malformed payload: stay silent, like the TS try/catch
+		}
 	}
 	if input.HookEventName == "" {
 		return nil

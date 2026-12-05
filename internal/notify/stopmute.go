@@ -11,17 +11,21 @@ import (
 // Built-in mute rules for the Stop path. A Stop event only deserves an alert
 // when the session is really waiting on the user. Two cases are muted:
 //
-//  1. background_tasks has an entry with status "running": the session merely
-//     paused and will be woken automatically when the background work (a
-//     background subagent, a background shell, ...) finishes. The official hook
-//     docs describe background_tasks as exactly this distinction.
+//  1. background_tasks has a running background subagent: the session merely
+//     paused and will be woken automatically when the subagent finishes. The
+//     official hook docs describe background_tasks as exactly this
+//     distinction. Background shells don't count: a dev server or a watcher
+//     started in the background stays "running" for the rest of the session,
+//     so muting on them would silence every later Stop.
 //  2. The session is a Claude Desktop child session (started by another
 //     session) and the turn that just ended was not started by the user. The
 //     Stop payload of a Desktop child session carries no marker at all, so the
 //     transcript is the only source: the first real user prompt of a child
 //     session has `"turnOrigin":"host_synthetic"`, and the turn's own origin is
 //     found by matching the Stop payload's prompt_id against the entries'
-//     promptId. Only `"turnOrigin":"human"` turns alert.
+//     promptId. Only turns from a known automated origin (host_synthetic,
+//     task_notification) are muted; "human", "sdk" (slash commands typed in
+//     Claude Desktop) and any unknown origin alert.
 //
 // turnOrigin is an undocumented internal field, so every rule fails open: an
 // unreadable transcript, a missing field, broken JSON or no matching entry all
@@ -50,21 +54,24 @@ func stopMuteReason(input hookInput) string {
 }
 
 // hasRunningBackgroundTask reports whether the raw background_tasks value is an
-// array containing an entry whose status is "running". It is decoded here,
-// separately from the rest of the payload, so an unexpected shape only disables
-// this rule instead of failing the whole hook input decode.
+// array containing a subagent entry whose status is "running". Only subagents
+// are guaranteed to finish and wake the session; shells (dev servers,
+// watchers) and unknown types may run forever, so they fail open. It is
+// decoded here, separately from the rest of the payload, so an unexpected
+// shape only disables this rule instead of failing the whole hook input decode.
 func hasRunningBackgroundTask(raw json.RawMessage) bool {
 	if len(raw) == 0 {
 		return false
 	}
 	var tasks []struct {
+		Type   string `json:"type"`
 		Status string `json:"status"`
 	}
 	if err := json.Unmarshal(raw, &tasks); err != nil {
 		return false
 	}
 	for _, t := range tasks {
-		if t.Status == "running" {
+		if t.Type == "subagent" && t.Status == "running" {
 			return true
 		}
 	}
@@ -106,6 +113,14 @@ func (e *transcriptEntry) isUserPrompt() bool {
 
 var userTypeMarker = []byte(`"user"`)
 
+// automatedTurnOrigins are the turnOrigin values of turns the user didn't start
+// in a child session. Anything else, including "sdk" (a slash command typed in
+// Claude Desktop) and values not seen yet, alerts.
+var automatedTurnOrigins = map[string]bool{
+	"host_synthetic":    true,
+	"task_notification": true,
+}
+
 // isChildSessionNonHumanTurn streams the transcript and reports whether it
 // belongs to a Desktop child session whose turn promptID was not started by a
 // human. Main sessions stop reading at their first user prompt, near the top
@@ -135,7 +150,7 @@ func isChildSessionNonHumanTurn(path, promptID string) bool {
 					seenFirstPrompt = true
 				}
 				if e.PromptID == promptID {
-					return e.TurnOrigin != "" && e.TurnOrigin != "human"
+					return automatedTurnOrigins[e.TurnOrigin]
 				}
 			}
 		}

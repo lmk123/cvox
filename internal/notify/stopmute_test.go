@@ -82,9 +82,13 @@ func TestHasRunningBackgroundTask(t *testing.T) {
 		{"missing", "", false},
 		{"null", "null", false},
 		{"empty array", "[]", false},
-		{"running shell", `[{"id":"b1","type":"shell","status":"running","command":"sleep 60"}]`, true},
-		{"completed only", `[{"id":"b1","status":"completed"},{"id":"b2","status":"failed"}]`, false},
-		{"one running among done", `[{"id":"b1","status":"completed"},{"id":"b2","status":"running"}]`, true},
+		{"running subagent", `[{"id":"a1","type":"subagent","status":"running","agent_type":"general-purpose"}]`, true},
+		// A background shell may be a dev server that never exits: fail open.
+		{"running shell", `[{"id":"b1","type":"shell","status":"running","command":"sleep 60"}]`, false},
+		{"running unknown type", `[{"id":"x1","type":"monitor","status":"running"}]`, false},
+		{"running without type", `[{"id":"x1","status":"running"}]`, false},
+		{"completed only", `[{"id":"a1","type":"subagent","status":"completed"},{"id":"b2","type":"shell","status":"failed"}]`, false},
+		{"running subagent among shells", `[{"id":"b1","type":"shell","status":"running"},{"id":"a2","type":"subagent","status":"running"}]`, true},
 		{"wrong shape object", `{"status":"running"}`, false},
 		{"wrong shape string", `"running"`, false},
 	}
@@ -124,6 +128,8 @@ func TestStopMuteReason(t *testing.T) {
 		userPrompt("host_synthetic", "c3", "<side-sessions-event>...</side-sessions-event>"),
 		userPrompt("task_notification", "c4", "<task-notification>done</task-notification>"),
 		userPrompt("", "c5", "entry without turnOrigin"),
+		userPrompt("sdk", "c6", "<command-name>/code-review</command-name>"),
+		userPrompt("some_future_origin", "c7", "unknown origin"),
 	)
 
 	// A child session whose transcript also contains broken lines and a
@@ -145,7 +151,7 @@ func TestStopMuteReason(t *testing.T) {
 		userPrompt("task_notification", "t2", "<task-notification/>"),
 	)
 
-	running := json.RawMessage(`[{"id":"b","type":"shell","status":"running"}]`)
+	running := json.RawMessage(`[{"id":"a","type":"subagent","status":"running"}]`)
 
 	cases := []struct {
 		name  string
@@ -162,12 +168,14 @@ func TestStopMuteReason(t *testing.T) {
 		{"child session human turn", hookInput{TranscriptPath: childSession, PromptID: "c2"}, ""},
 		{"child session host-injected event turn", hookInput{TranscriptPath: childSession, PromptID: "c3"}, muteReasonChildSession},
 		{"child session task-notification turn", hookInput{TranscriptPath: childSession, PromptID: "c4"}, muteReasonChildSession},
+		{"child session slash-command (sdk) turn", hookInput{TranscriptPath: childSession, PromptID: "c6"}, ""},
 
 		{"messy child skips bad and huge lines", hookInput{TranscriptPath: messyChild, PromptID: "m2"}, muteReasonChildSession},
 		{"tool_result sharing promptId is skipped", hookInput{TranscriptPath: toolResultFirst, PromptID: "t2"}, muteReasonChildSession},
 
 		// Fail open.
 		{"turnOrigin missing on matching prompt", hookInput{TranscriptPath: childSession, PromptID: "c5"}, ""},
+		{"unknown turnOrigin on matching prompt", hookInput{TranscriptPath: childSession, PromptID: "c7"}, ""},
 		{"no matching prompt", hookInput{TranscriptPath: childSession, PromptID: "nope"}, ""},
 		{"prompt_id missing", hookInput{TranscriptPath: childSession}, ""},
 		{"transcript_path missing", hookInput{PromptID: "c4"}, ""},
@@ -216,7 +224,9 @@ func TestRunStopMuteDebugLog(t *testing.T) {
 		return string(b)
 	}
 	payloads := []string{
-		payload(map[string]any{"background_tasks": []any{map[string]any{"status": "running"}}}),
+		payload(map[string]any{"background_tasks": []any{map[string]any{"type": "subagent", "status": "running"}}}),
+		// A wrongly typed field must not drop the event: it is still logged.
+		payload(map[string]any{"prompt_id": 42}),
 		payload(map[string]any{"transcript_path": transcript, "prompt_id": "c2", "background_tasks": []any{}}),
 		payload(map[string]any{"transcript_path": transcript, "prompt_id": "missing"}),
 	}
@@ -231,17 +241,20 @@ func TestRunStopMuteDebugLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(content)), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 log lines, got %d: %q", len(lines), content)
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 log lines, got %d: %q", len(lines), content)
 	}
 	if !strings.HasSuffix(lines[0], " muted=background_tasks") {
 		t.Errorf("line 1 = %q, want muted=background_tasks", lines[0])
 	}
-	if !strings.HasSuffix(lines[1], " muted=child_session") {
-		t.Errorf("line 2 = %q, want muted=child_session", lines[1])
+	if !strings.Contains(lines[1], "Stop tool= cwd=") || strings.Contains(lines[1], "muted=") {
+		t.Errorf("line 2 = %q, want an unmuted Stop line for the mistyped prompt_id", lines[1])
 	}
-	if strings.Contains(lines[2], "muted=") {
-		t.Errorf("line 3 = %q, want no mute reason", lines[2])
+	if !strings.HasSuffix(lines[2], " muted=child_session") {
+		t.Errorf("line 3 = %q, want muted=child_session", lines[2])
+	}
+	if strings.Contains(lines[3], "muted=") {
+		t.Errorf("line 4 = %q, want no mute reason", lines[3])
 	}
 }
 
