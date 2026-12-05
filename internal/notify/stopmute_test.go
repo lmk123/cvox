@@ -73,6 +73,43 @@ func queuedCommand(origin map[string]any, prompt string) string {
 	return string(b)
 }
 
+// startSessionUse is an assistant line calling start_session. wake nil leaves
+// wake_when_done out; otherwise it is written as given (any JSON value).
+func startSessionUse(id string, wake any) string {
+	return toolUseLine("assistant", id, "mcp__ccd_session__start_session", wake)
+}
+
+func toolUseLine(entryType, id, name string, wake any) string {
+	input := map[string]any{"initiation": "user_asked", "context": "fresh", "title": "Round 2", "prompt": "review the PR"}
+	if wake != nil {
+		input["wake_when_done"] = wake
+	}
+	b, _ := json.Marshal(map[string]any{
+		"type": entryType,
+		"message": map[string]any{"role": "assistant", "content": []any{
+			map[string]any{"type": "text", "text": "Starting the next round."},
+			map[string]any{"type": "tool_use", "id": id, "name": name, "input": input},
+		}},
+	})
+	return string(b)
+}
+
+// toolResultFor is a user line carrying the tool_result for tool_use id, its
+// content an array of text blocks as start_session returns it.
+func toolResultFor(promptID, id, text string, isError bool) string {
+	b, _ := json.Marshal(map[string]any{
+		"type":     "user",
+		"promptId": promptID,
+		"message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": id, "is_error": isError,
+				"content": []any{map[string]any{"type": "text", "text": text}}},
+		}},
+	})
+	return string(b)
+}
+
+const startedText = `Started session "Round 2" (session_id: local_123, name: round-2). It runs on its own; you get a note here when its turn ends.`
+
 func writeTranscript(t *testing.T, lines ...string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "transcript.jsonl")
@@ -234,6 +271,164 @@ func TestStopMuteReason(t *testing.T) {
 	}
 }
 
+func TestStopMuteReasonSessionPending(t *testing.T) {
+	// A main session (first prompt typed by the user) driving a chain of
+	// child sessions: each report wakes it as a host_synthetic turn.
+	mainStart := []string{
+		`{"type":"permission-mode","permissionMode":"default"}`,
+		userPrompt("human", "h1", "/pr-review-loop"),
+		startSessionUse("toolu_h1", true),
+		toolResultFor("h1", "toolu_h1", startedText, false),
+		assistantEntry("I'll report back when round 1 ends."),
+	}
+	transcript := func(turn ...string) string {
+		return writeTranscript(t, append(append([]string{}, mainStart...), turn...)...)
+	}
+	woken := userPromptBlocks("host_synthetic", "w1", `<system-reminder>The session "Round 1" you started ended its turn.</system-reminder>`)
+
+	cases := []struct {
+		name  string
+		lines []string
+		want  string
+	}{
+		{"woken turn starts a waking session", []string{
+			woken,
+			assistantEntry("round 1 found 2 issues, fixed"),
+			startSessionUse("toolu_w1", true),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+			assistantEntry("Round 2 started."),
+		}, muteReasonSessionPending},
+		{"task-notification turn starts a waking session", []string{
+			userPrompt("task_notification", "w1", "<task-notification/>"),
+			startSessionUse("toolu_w1", true),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, muteReasonSessionPending},
+		{"one of several start_session calls succeeds", []string{
+			woken,
+			startSessionUse("toolu_a", true),
+			toolResultFor("w1", "toolu_a", "Error: the app refused", true),
+			startSessionUse("toolu_b", true),
+			toolResultFor("w1", "toolu_b", startedText, false),
+		}, muteReasonSessionPending},
+		{"automated mid-turn messages keep it muted", []string{
+			woken,
+			queuedCommand(map[string]any{"kind": "task-notification"}, "<task-notification/>"),
+			startSessionUse("toolu_w1", true),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+			queuedCommand(map[string]any{"kind": "peer", "from": "a1"}, "<agent-message/>"),
+		}, muteReasonSessionPending},
+		{"plain string tool_result content", []string{
+			woken,
+			startSessionUse("toolu_w1", true),
+			`{"type":"user","promptId":"w1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_w1","content":"Started session \"Round 2\" (session_id: local_1)."}]}}`,
+		}, muteReasonSessionPending},
+
+		// Must alert.
+		{"final summary turn starts nothing", []string{
+			woken,
+			assistantEntry("All 3 rounds done. Merge the PR?"),
+		}, ""},
+		{"relaying a child session's question", []string{
+			woken,
+			assistantEntry("Round 2 asks: should X be kept?"),
+		}, ""},
+		{"own_initiative card instead of a start", []string{
+			woken,
+			startSessionUse("toolu_w1", nil),
+			toolResultFor("w1", "toolu_w1", "Proposed a task card (task_id: task_ab12). The user can start it.", false),
+		}, ""},
+		{"wake_when_done false", []string{
+			woken,
+			startSessionUse("toolu_w1", false),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
+		{"wake_when_done mistyped", []string{
+			woken,
+			startSessionUse("toolu_w1", "true"),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
+		{"start_session result is an error", []string{
+			woken,
+			startSessionUse("toolu_w1", true),
+			toolResultFor("w1", "toolu_w1", startedText, true),
+		}, ""},
+		{"start_session result is not Started session", []string{
+			woken,
+			startSessionUse("toolu_w1", true),
+			toolResultFor("w1", "toolu_w1", "Not started: the app caps how many sessions run at once.", false),
+		}, ""},
+		{"start_session interrupted before its result", []string{
+			woken,
+			startSessionUse("toolu_w1", true),
+		}, ""},
+		{"result for another tool_use id", []string{
+			woken,
+			startSessionUse("toolu_w1", true),
+			toolResultFor("w1", "toolu_other", startedText, false),
+		}, ""},
+		{"other tool whose name lacks start_session", []string{
+			woken,
+			toolUseLine("assistant", "toolu_w1", "mcp__ccd_session__send_message", true),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
+		{"tool_use only in an api-request-blob entry", []string{
+			woken,
+			toolUseLine("api-request-blob", "toolu_w1", "mcp__ccd_session__start_session", true),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
+		{"user typed mid-turn", []string{
+			woken,
+			queuedCommand(nil, "wait, stop after this round"),
+			startSessionUse("toolu_w1", true),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
+		{"user typed after the start", []string{
+			woken,
+			startSessionUse("toolu_w1", true),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+			queuedCommand(nil, "also check the docs"),
+		}, ""},
+		{"human turn starts a waking session", []string{
+			userPrompt("human", "w1", "run two more rounds"),
+			startSessionUse("toolu_w1", true),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
+		{"sdk turn starts a waking session", []string{
+			userPrompt("sdk", "w1", "<command-name>/pr-review-loop</command-name>"),
+			startSessionUse("toolu_w1", true),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := transcript(c.lines...)
+			if got := stopMuteReason(hookInput{TranscriptPath: p, PromptID: "w1"}); got != c.want {
+				t.Errorf("stopMuteReason() = %q, want %q", got, c.want)
+			}
+		})
+	}
+
+	t.Run("start in an earlier turn doesn't count", func(t *testing.T) {
+		// Turn h1 (human) started a waking session; turn w1 starts nothing.
+		p := transcript(woken, assistantEntry("All done."))
+		if got := stopMuteReason(hookInput{TranscriptPath: p, PromptID: "w1"}); got != "" {
+			t.Errorf("stopMuteReason() = %q, want \"\"", got)
+		}
+	})
+
+	t.Run("child session reports child_session", func(t *testing.T) {
+		p := writeTranscript(t,
+			userPrompt("host_synthetic", "c1", childBrief),
+			userPrompt("host_synthetic", "c2", "<side-sessions-event>...</side-sessions-event>"),
+			startSessionUse("toolu_c2", true),
+			toolResultFor("c2", "toolu_c2", startedText, false),
+		)
+		if got := stopMuteReason(hookInput{TranscriptPath: p, PromptID: "c2"}); got != muteReasonChildSession {
+			t.Errorf("stopMuteReason() = %q, want %q", got, muteReasonChildSession)
+		}
+	})
+}
+
 func TestStopMuteReasonFirstPromptMissingOrigin(t *testing.T) {
 	// A transcript whose first real prompt lacks turnOrigin (older Claude Code)
 	// is treated as a main session.
@@ -260,6 +455,12 @@ func TestRunStopMuteDebugLog(t *testing.T) {
 		userPrompt("host_synthetic", "c1", childBrief),
 		userPrompt("task_notification", "c2", "<task-notification/>"),
 	)
+	mainTranscript := writeTranscript(t,
+		userPrompt("human", "h1", "/pr-review-loop"),
+		userPrompt("host_synthetic", "h2", "<system-reminder>round 1 ended</system-reminder>"),
+		startSessionUse("toolu_h2", true),
+		toolResultFor("h2", "toolu_h2", startedText, false),
+	)
 
 	payload := func(fields map[string]any) string {
 		fields["hook_event_name"] = "Stop"
@@ -273,6 +474,7 @@ func TestRunStopMuteDebugLog(t *testing.T) {
 		payload(map[string]any{"prompt_id": 42}),
 		payload(map[string]any{"transcript_path": transcript, "prompt_id": "c2", "background_tasks": []any{}}),
 		payload(map[string]any{"transcript_path": transcript, "prompt_id": "missing"}),
+		payload(map[string]any{"transcript_path": mainTranscript, "prompt_id": "h2"}),
 	}
 	for _, p := range payloads {
 		if err := Run(strings.NewReader(p), proj, false); err != nil {
@@ -285,8 +487,8 @@ func TestRunStopMuteDebugLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(content)), "\n")
-	if len(lines) != 4 {
-		t.Fatalf("expected 4 log lines, got %d: %q", len(lines), content)
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 log lines, got %d: %q", len(lines), content)
 	}
 	if !strings.HasSuffix(lines[0], " muted=background_tasks") {
 		t.Errorf("line 1 = %q, want muted=background_tasks", lines[0])
@@ -300,29 +502,37 @@ func TestRunStopMuteDebugLog(t *testing.T) {
 	if strings.Contains(lines[3], "muted=") {
 		t.Errorf("line 4 = %q, want no mute reason", lines[3])
 	}
+	if !strings.HasSuffix(lines[4], " muted=session_pending") {
+		t.Errorf("line 5 = %q, want muted=session_pending", lines[4])
+	}
 }
 
-// BenchmarkChildSessionScan measures a worst-case scan: a ~6 MB child-session
-// transcript with no matching prompt, so every line is read.
-func BenchmarkChildSessionScan(b *testing.B) {
-	lines := []string{userPrompt("host_synthetic", "c1", childBrief)}
-	for i := 0; i < 1200; i++ {
-		switch i % 6 {
-		case 0:
-			lines = append(lines, toolResult("c1"))
-		case 1:
-			lines = append(lines, assistantEntry(strings.Repeat("y", 20*1024)))
-		default:
-			lines = append(lines, assistantEntry(strings.Repeat("z", 2*1024)))
-		}
-	}
-	lines = append(lines, assistantEntry(strings.Repeat("x", 225*1024)))
-	p := filepath.Join(b.TempDir(), "big.jsonl")
-	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
-		b.Fatal(err)
-	}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		isChildSessionAutomatedTurn(p, "nomatch")
+// BenchmarkTurnScan measures worst-case scans of a ~6 MB transcript with no
+// matching prompt, so every line is read: a child session and a main session
+// (which, since the session_pending rule, also scans to the end).
+func BenchmarkTurnScan(b *testing.B) {
+	for _, first := range []string{"host_synthetic", "human"} {
+		b.Run(first, func(b *testing.B) {
+			lines := []string{userPrompt(first, "c1", childBrief)}
+			for i := 0; i < 1200; i++ {
+				switch i % 6 {
+				case 0:
+					lines = append(lines, toolResult("c1"))
+				case 1:
+					lines = append(lines, assistantEntry(strings.Repeat("y", 20*1024)))
+				default:
+					lines = append(lines, assistantEntry(strings.Repeat("z", 2*1024)))
+				}
+			}
+			lines = append(lines, assistantEntry(strings.Repeat("x", 225*1024)))
+			p := filepath.Join(b.TempDir(), "big.jsonl")
+			if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				scanTurn(p, "nomatch")
+			}
+		})
 	}
 }

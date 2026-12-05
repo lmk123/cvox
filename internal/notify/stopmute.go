@@ -6,10 +6,11 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"strings"
 )
 
 // Built-in mute rules for the Stop path. A Stop event only deserves an alert
-// when the session is really waiting on the user. Two cases are muted:
+// when the session is really waiting on the user. Three cases are muted:
 //
 //  1. background_tasks has a running background subagent: the session merely
 //     paused and will be woken automatically when the subagent finishes. The
@@ -28,6 +29,14 @@ import (
 //     Claude Desktop) and any unknown origin alert. A turn that took in a
 //     message the user may have typed mid-turn (a queued_command attachment
 //     not from a known automated source) alerts too.
+//  3. In any session, a turn from a known automated origin (with no user
+//     message mid-turn, as in 2) that successfully started a Claude Desktop
+//     session with wake_when_done: the new session will wake this one when
+//     its turn ends, so the user isn't needed yet. This is a parent session
+//     driving a chain of child sessions (e.g. one review round after another):
+//     each report wakes it, it starts the next round and stops. The turn that
+//     only summarizes, relays a question or proposes a session card started
+//     no waking session, so it alerts.
 //
 // turnOrigin is an undocumented internal field, so every rule fails open: an
 // unreadable transcript, a missing field, broken JSON or no matching entry all
@@ -39,6 +48,7 @@ import (
 const (
 	muteReasonBackgroundTasks = "background_tasks"
 	muteReasonChildSession    = "child_session"
+	muteReasonSessionPending  = "session_pending"
 )
 
 // stopMuteReason returns why a Stop event should be muted, or "" to alert.
@@ -49,8 +59,14 @@ func stopMuteReason(input hookInput) string {
 	if input.TranscriptPath == "" || input.PromptID == "" {
 		return ""
 	}
-	if isChildSessionAutomatedTurn(input.TranscriptPath, input.PromptID) {
+	s := scanTurn(input.TranscriptPath, input.PromptID)
+	switch {
+	case !s.automatedTurn:
+		return ""
+	case s.childSession:
 		return muteReasonChildSession
+	case s.startedWakingSession:
+		return muteReasonSessionPending
 	}
 	return ""
 }
@@ -115,9 +131,10 @@ func (e *transcriptEntry) isUserPrompt() bool {
 
 var userTypeMarker = []byte(`"user"`)
 
-// automatedTurnOrigins are the turnOrigin values of turns the user didn't start
-// in a child session. Anything else, including "sdk" (a slash command typed in
-// Claude Desktop) and values not seen yet, alerts.
+// automatedTurnOrigins are the turnOrigin values of turns the user didn't start:
+// a host-injected event (a child session's brief, a side-session report) and a
+// background task's notification. Anything else, including "sdk" (a slash
+// command typed in Claude Desktop) and values not seen yet, alerts.
 var automatedTurnOrigins = map[string]bool{
 	"host_synthetic":    true,
 	"task_notification": true,
@@ -157,17 +174,141 @@ func isUserQueuedMessage(line []byte) bool {
 	return !automatedQueuedOrigins[origin.Kind]
 }
 
-// isChildSessionAutomatedTurn streams the transcript and reports whether it
-// belongs to a Desktop child session whose turn promptID came from a known
-// automated origin (automatedTurnOrigins) and took in no message the user may
-// have typed mid-turn (isUserQueuedMessage). Main sessions stop reading at
-// their first user prompt, near the top of the file; only child sessions scan
-// on to the matching prompt and then through the rest of that turn, which is
-// the tail of the file since Stop belongs to the latest turn.
-func isChildSessionAutomatedTurn(path, promptID string) bool {
+var startSessionMarker = []byte("start_session")
+
+// startedSessionPrefix opens the result text of a start_session call that
+// actually started a session. A refused call, or a proposal card the user has
+// yet to start, reads differently.
+const startedSessionPrefix = "Started session"
+
+// wakingStartSessionIDs returns the tool_use ids of the start_session calls in
+// an assistant line that asked to be woken when the new session's turn ends
+// (input.wake_when_done == true). Only "assistant" entries count: other entry
+// types (such as api-request-blob) repeat tool_use blocks.
+func wakingStartSessionIDs(line []byte) [][]byte {
+	var e struct {
+		Type    string `json:"type"`
+		Message struct {
+			Content []struct {
+				Type  string          `json:"type"`
+				ID    string          `json:"id"`
+				Name  string          `json:"name"`
+				Input json.RawMessage `json:"input"`
+			} `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &e) != nil || e.Type != "assistant" {
+		return nil
+	}
+	var ids [][]byte
+	for _, b := range e.Message.Content {
+		if b.Type != "tool_use" || b.ID == "" || !strings.HasSuffix(b.Name, "start_session") {
+			continue
+		}
+		var in struct {
+			WakeWhenDone bool `json:"wake_when_done"`
+		}
+		if json.Unmarshal(b.Input, &in) == nil && in.WakeWhenDone {
+			ids = append(ids, []byte(b.ID))
+		}
+	}
+	return ids
+}
+
+// startedSessionResult reports whether a user line carries a successful
+// tool_result for one of the pending start_session tool_use ids: not an error,
+// and its text opens with startedSessionPrefix.
+func startedSessionResult(line []byte, pending [][]byte) bool {
+	var e struct {
+		Type    string `json:"type"`
+		Message struct {
+			Content []struct {
+				Type      string          `json:"type"`
+				ToolUseID string          `json:"tool_use_id"`
+				IsError   bool            `json:"is_error"`
+				Content   json.RawMessage `json:"content"`
+			} `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &e) != nil || e.Type != "user" {
+		return false
+	}
+	for _, b := range e.Message.Content {
+		if b.Type != "tool_result" || b.IsError || !containsID(pending, b.ToolUseID) {
+			continue
+		}
+		if strings.HasPrefix(toolResultText(b.Content), startedSessionPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// toolResultText returns a tool_result's text: the content itself when it is a
+// string, else its first text block's text.
+func toolResultText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return ""
+	}
+	for _, b := range blocks {
+		if b.Type == "text" {
+			return b.Text
+		}
+	}
+	return ""
+}
+
+func containsID(ids [][]byte, id string) bool {
+	for _, x := range ids {
+		if string(x) == id {
+			return true
+		}
+	}
+	return false
+}
+
+func containsAny(line []byte, markers [][]byte) bool {
+	for _, m := range markers {
+		if bytes.Contains(line, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// turnScan is what scanTurn learns about the transcript and the turn that just
+// ended. The zero value means "alert".
+type turnScan struct {
+	// childSession: the first real user prompt is host_synthetic, i.e. the
+	// session was started by another Claude Desktop session.
+	childSession bool
+	// automatedTurn: the turn's prompt was found, came from a known automated
+	// origin (automatedTurnOrigins) and the turn took in no message the user
+	// may have typed mid-turn (isUserQueuedMessage).
+	automatedTurn bool
+	// startedWakingSession: the turn successfully started a session with
+	// wake_when_done, which will wake this session when its turn ends.
+	startedWakingSession bool
+}
+
+// scanTurn streams the transcript once for every transcript-based Stop rule.
+// It notes whether the first real user prompt is host_synthetic, scans on to
+// the prompt matching promptID, and then reads the rest of that turn, which is
+// the tail of the file since Stop belongs to the latest turn. Before the match
+// only lines holding the prompt id are decoded; after it, only lines holding a
+// queued_command, a start_session call or the result of a pending one.
+func scanTurn(path, promptID string) turnScan {
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return turnScan{}
 	}
 	defer f.Close()
 
@@ -175,29 +316,38 @@ func isChildSessionAutomatedTurn(path, promptID string) bool {
 	// exceed any fixed Scanner token limit.
 	r := bufio.NewReaderSize(f, 64*1024)
 	promptMarker := []byte(promptID)
+	var s turnScan
 	seenFirstPrompt := false
 	matched := false
+	var pending [][]byte // tool_use ids of waking start_session calls this turn
 	for {
 		line, err := r.ReadBytes('\n')
 		switch {
 		case len(line) == 0:
 		case matched:
 			if bytes.Contains(line, queuedCommandMarker) && isUserQueuedMessage(line) {
-				return false
+				return turnScan{}
+			}
+			if s.startedWakingSession {
+				break // only a user message mid-turn can still change the answer
+			}
+			if bytes.Contains(line, startSessionMarker) {
+				pending = append(pending, wakingStartSessionIDs(line)...)
+			}
+			if containsAny(line, pending) && startedSessionResult(line, pending) {
+				s.startedWakingSession = true
 			}
 		case bytes.Contains(line, userTypeMarker) &&
 			(!seenFirstPrompt || bytes.Contains(line, promptMarker)):
 			var e transcriptEntry
 			if json.Unmarshal(line, &e) == nil && e.isUserPrompt() {
 				if !seenFirstPrompt {
-					if e.TurnOrigin != "host_synthetic" {
-						return false // not a child session
-					}
 					seenFirstPrompt = true
+					s.childSession = e.TurnOrigin == "host_synthetic"
 				}
 				if e.PromptID == promptID {
 					if !automatedTurnOrigins[e.TurnOrigin] {
-						return false
+						return turnScan{}
 					}
 					matched = true
 				}
@@ -206,9 +356,10 @@ func isChildSessionAutomatedTurn(path, promptID string) bool {
 		if err != nil {
 			if err != io.EOF {
 				os.Stderr.WriteString("cvox: " + err.Error() + "\n")
-				return false
+				return turnScan{}
 			}
-			return matched
+			s.automatedTurn = matched
+			return s
 		}
 	}
 }
