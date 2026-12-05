@@ -53,8 +53,9 @@ Whether a given project actually speaks is controlled by a `.cvox.json` file:
 `LC_ALL`/`LC_MESSAGES`/`LANG`; `en` if unsupported), and voice alerts on
 (`tts.enabled: true`, `desktop.enabled: false`). If the file already exists,
 every field you set is kept and only missing ones are filled in — except that a
-project `.cvox.json` keeps leaving out any field your `~/.cvox.json` sets, so it
-goes on inheriting it. Edit the file to change the language, the messages, or
+project `.cvox.json` keeps leaving out the language and notification-method
+fields your `~/.cvox.json` sets, so it goes on inheriting them (a missing
+`project` is always filled with the directory name). Edit the file to change the language, the messages, or
 the notification method.
 
 A project with no `.cvox.json` (neither in its root nor in your home dir) stays
@@ -110,9 +111,9 @@ Create a `.cvox.json` in your project root or home directory (`~/.cvox.json`) to
 | `desktop.enabled` | boolean | `false` | Enable/disable desktop notifications globally |
 | `debug` | boolean | `false` | When true, `cvox notify` appends each received hook event (event name, tool name, cwd) to `<project>/.cvox.log` for troubleshooting |
 
-Config files are merged with deep merge — you only need to specify the fields you want to override; delete a field from a `.cvox.json` to fall back to the parent layer (defaults → `~/.cvox.json`); re-running `cvox init` won't add it back as long as `~/.cvox.json` sets it. Both `tts.enabled` and `desktop.enabled` default to `false`, so a project only speaks once a `.cvox.json` turns one of them on (which `cvox init` does for you).
+Config files are merged with deep merge — you only need to specify the fields you want to override; delete a field from a `.cvox.json` to fall back to the parent layer (defaults → `~/.cvox.json`); re-running `cvox init` won't add `language`, `tts.enabled` or `desktop.enabled` back as long as `~/.cvox.json` sets it. Both `tts.enabled` and `desktop.enabled` default to `false`, so a project only speaks once a `.cvox.json` turns one of them on (which `cvox init` does for you).
 
-Messages come from `language` unless you set `hooks.*.message` yourself: a custom message set in any layer wins over `language`. For example, `"language": "zh-cn"` makes the task-completion alert say `Claude Code 任务完成，来自 {project}`. `.cvox.json` files written by older versions of `cvox init` contain the full built-in messages instead of `language`; re-running `cvox init` replaces them with the matching `language` (custom messages are left alone, and so is a built-in message whose alert has a custom message in `~/.cvox.json`, so that alert doesn't change). Until then, such built-in messages in `~/.cvox.json` don't override a project's `language`. If an existing `.cvox.json` isn't valid JSON, `cvox init` stops with an error instead of overwriting it (an empty file is treated as missing).
+Messages come from `language` unless you set `hooks.*.message` yourself: a custom message set in any layer wins over `language`. For example, `"language": "zh-cn"` makes the task-completion alert say `Claude Code 任务完成，来自 {project}`. `.cvox.json` files written by older versions of `cvox init` contain the full built-in messages instead of `language`; re-running `cvox init` replaces them with the matching `language` (custom messages are left alone, and so is a built-in message whose alert has a custom message in `~/.cvox.json`, so that alert doesn't change). Until then, such built-in messages in `~/.cvox.json` don't override a project's `language`. If an existing `.cvox.json` isn't valid JSON, `cvox init` stops with an error instead of overwriting it (an empty file, or one holding just `null`, is treated as missing).
 
 `debug` is hand-authored only (`cvox init` never writes it). Turn it on when you need to see which hook fires for a given prompt: every received event is appended to `<project>/.cvox.log`, and events silenced by a built-in mute rule end with `muted=<reason>` (`tool`, `background_tasks` or `child_session`). Add `.cvox.log` to your `.gitignore` so the log isn't accidentally committed.
 

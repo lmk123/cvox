@@ -135,8 +135,9 @@ func readPartial(path string) *partial {
 
 // ReadPartialStrict is the strict counterpart of ReadPartial for callers that
 // are about to rewrite the file: a missing (or empty, whitespace-only) file
-// yields (nil, nil), but a file that exists with content that cannot be read or
-// parsed is an error, so it is never mistaken for "empty" and overwritten.
+// yields (nil, nil), and so does a bare `null` document, which holds nothing
+// either; but a file that exists with content that cannot be read or parsed is
+// an error, so it is never mistaken for "empty" and overwritten.
 func ReadPartialStrict(path string) (*Partial, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -145,7 +146,7 @@ func ReadPartialStrict(path string) (*Partial, error) {
 		}
 		return nil, err
 	}
-	if len(bytes.TrimSpace(content)) == 0 {
+	if trimmed := bytes.TrimSpace(content); len(trimmed) == 0 || string(trimmed) == "null" {
 		return nil, nil
 	}
 	var p partial

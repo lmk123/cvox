@@ -7,6 +7,9 @@ import (
 	"github.com/lmk123/cvox/internal/config"
 )
 
+// ja is a fake language detector for projectInput.
+func ja() string { return "ja" }
+
 func TestDefaultProjectName(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -138,7 +141,7 @@ func TestProjectInput(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := projectInput(tt.existing, nil, "dir", "ja")
+			got := projectInput(tt.existing, nil, "dir", ja)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("projectInput() = %s, want %s", formatInput(got), formatInput(tt.want))
 			}
@@ -245,6 +248,17 @@ func TestProjectInputInheritsFromParent(t *testing.T) {
 			want:     config.ProjectInput{Project: "dir", Language: ptr("zh-cn"), NotificationMsg: ptr(zh.Notification), TTSEnabled: ptr(true), DesktopEnabled: ptr(false)},
 		},
 		{
+			// apply only clears an inherited message that is the same event's
+			// template, so a Stop template sitting in the parent's notification
+			// slot overrides a project language: keep the project's own template.
+			name: "parent message that is another event's template counts as custom",
+			parent: &config.Partial{Hooks: &config.PartialHooks{
+				Notification: &config.PartialEvent{Message: ptr(config.Locales["en"].Stop)},
+			}},
+			existing: &config.Partial{Hooks: legacyParent.Hooks},
+			want:     config.ProjectInput{Project: "dir", Language: ptr("zh-cn"), NotificationMsg: ptr(zh.Notification), TTSEnabled: ptr(true), DesktopEnabled: ptr(false)},
+		},
+		{
 			name: "own legacy templates still migrate", parent: parent,
 			existing: &config.Partial{Hooks: legacyParent.Hooks},
 			want:     config.ProjectInput{Project: "dir", Language: ptr("zh-cn")},
@@ -252,7 +266,7 @@ func TestProjectInputInheritsFromParent(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := projectInput(tt.existing, tt.parent, "dir", "ja")
+			got := projectInput(tt.existing, tt.parent, "dir", ja)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("projectInput() = %s, want %s", formatInput(got), formatInput(tt.want))
 			}
@@ -293,5 +307,36 @@ func TestLanguageLabel(t *testing.T) {
 		if got := languageLabel(&in, nil); got != want {
 			t.Errorf("languageLabel(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// The language probe may spawn an OS command, so it only runs when its result
+// is actually written.
+func TestProjectInputDetectsLanguageOnlyWhenNeeded(t *testing.T) {
+	zh := config.Locales["zh-cn"]
+	legacy := &config.PartialHooks{
+		Notification: &config.PartialEvent{Message: ptr(zh.Notification)},
+		Stop:         &config.PartialEvent{Message: ptr(zh.Stop)},
+	}
+	tests := []struct {
+		name     string
+		existing *config.Partial
+		parent   *config.Partial
+		want     bool
+	}{
+		{name: "new file", existing: nil, want: true},
+		{name: "existing file without language", existing: &config.Partial{}, want: true},
+		{name: "existing language", existing: &config.Partial{Language: ptr("ko")}, want: false},
+		{name: "legacy templates", existing: &config.Partial{Hooks: legacy}, want: false},
+		{name: "inherited from parent", existing: &config.Partial{}, parent: &config.Partial{Language: ptr("ko")}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			projectInput(tt.existing, tt.parent, "dir", func() string { called = true; return "ja" })
+			if called != tt.want {
+				t.Errorf("detectLang called = %v, want %v", called, tt.want)
+			}
+		})
 	}
 }

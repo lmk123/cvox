@@ -407,8 +407,8 @@ func TestReadPartialStrict(t *testing.T) {
 		t.Errorf("missing file: got (%v, %v), want (nil, nil)", p, err)
 	}
 
-	// An empty file holds nothing to protect, so it counts as missing.
-	for _, empty := range []string{"", " \n"} {
+	// An empty file (or a bare null) holds nothing to protect, so it counts as missing.
+	for _, empty := range []string{"", " \n", "null", " null\n"} {
 		writeJSON(t, dir, empty)
 		if p, err := ReadPartialStrict(path); p != nil || err != nil {
 			t.Errorf("empty file %q: got (%v, %v), want (nil, nil)", empty, p, err)

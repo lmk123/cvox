@@ -20,13 +20,17 @@ func ptr[T any](v T) *T {
 // projectInput decides what `cvox init` writes to .cvox.json, without asking
 // anything. Every field already present in the existing file is kept as is, so
 // re-running init never clobbers hand edits; missing fields get the defaults:
-// project = defaultName, language = detectedLang, voice on, desktop off.
+// project = defaultName, language = detectLang(), voice on, desktop off.
+// detectLang is only called when that default is actually written, since it
+// may spawn an OS command.
 //
 // parent is the layer the file inherits from (~/.cvox.json for a project init,
 // nil for --global). When the file already exists, a field it leaves out that
 // parent sets stays left out, so it keeps inheriting: that is how older init
 // versions wrote an "Inherit" choice, and how a user falls back to the parent
-// by deleting a field. A brand-new file always gets every default, since it is
+// by deleting a field. `project` is the exception: it is always filled with
+// defaultName, because the parent's project names the home directory (it is
+// what `cvox init --global` writes), not this project. A brand-new file always gets every default, since it is
 // committed and travels to machines that have no ~/.cvox.json.
 //
 // Legacy migration: older versions of init wrote the full built-in message
@@ -35,14 +39,14 @@ func ptr[T any](v T) *T {
 // dropped in favour of `language: <that locale>`. Custom messages are kept, and
 // so is a template whose event has a custom message in parent: dropping it
 // would let that parent message take over the alert.
-func projectInput(existing, parent *config.Partial, defaultName, detectedLang string) config.ProjectInput {
+func projectInput(existing, parent *config.Partial, defaultName string, detectLang func() string) config.ProjectInput {
 	in := config.ProjectInput{
 		Project:        defaultName,
-		Language:       ptr(detectedLang),
 		TTSEnabled:     ptr(true),
 		DesktopEnabled: ptr(false),
 	}
 	if existing == nil {
+		in.Language = ptr(detectLang())
 		return in
 	}
 	if parent == nil {
@@ -65,14 +69,14 @@ func projectInput(existing, parent *config.Partial, defaultName, detectedLang st
 		in.Language = ptr(code)
 		// A custom parent message is only overridden by the project's own
 		// message, not by its language, so keep that event's template.
-		if !hasCustomMessage(parentNotification(parent)) {
+		if !hasCustomMessage(parentNotification(parent), notificationTemplate) {
 			in.NotificationMsg = nil
 		}
-		if !hasCustomMessage(parentStop(parent)) {
+		if !hasCustomMessage(parentStop(parent), stopTemplate) {
 			in.StopMsg = nil
 		}
-	} else if parentSetsLanguage(parent) {
-		in.Language = nil
+	} else if !parentSetsLanguage(parent) {
+		in.Language = ptr(detectLang())
 	}
 	if existing.TTS != nil && existing.TTS.Enabled != nil {
 		in.TTSEnabled = existing.TTS.Enabled
@@ -122,14 +126,19 @@ func parentStop(p *config.Partial) *config.PartialEvent {
 	return p.Hooks.Stop
 }
 
+func notificationTemplate(m config.LocaleMessages) string { return m.Notification }
+func stopTemplate(m config.LocaleMessages) string         { return m.Stop }
+
 // hasCustomMessage reports whether ev sets a message that is not one of the
-// built-in templates (which a project `language` would replace anyway).
-func hasCustomMessage(ev *config.PartialEvent) bool {
+// built-in templates for its event (field picks the event's template). Like
+// config.apply, only a template of the same event counts: that is what a
+// project `language` replaces, so anything else keeps overriding it.
+func hasCustomMessage(ev *config.PartialEvent, field func(config.LocaleMessages) string) bool {
 	if ev == nil || ev.Message == nil || *ev.Message == "" {
 		return false
 	}
 	for _, m := range config.Locales {
-		if *ev.Message == m.Notification || *ev.Message == m.Stop {
+		if *ev.Message == field(m) {
 			return false
 		}
 	}
@@ -292,7 +301,7 @@ func Init(args []string) error {
 		existing,
 		parent,
 		defaultProjectName(cwd, home, *global),
-		config.DetectLanguage(),
+		config.DetectLanguage,
 	)
 
 	// Inject hooks. Hooks are always written to the global ~/.claude/settings.json
