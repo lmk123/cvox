@@ -317,6 +317,11 @@ func TestStopMuteReasonSessionPending(t *testing.T) {
 			toolResultFor("w1", "toolu_w1", startedText, false),
 			queuedCommand(map[string]any{"kind": "peer", "from": "a1"}, "<agent-message/>"),
 		}, muteReasonSessionPending},
+		{"bare start_session tool name, explicit local target", []string{
+			woken,
+			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_w1","name":"start_session","input":{"initiation":"user_asked","target":"local","wake_when_done":true}}]}}`,
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, muteReasonSessionPending},
 		{"plain string tool_result content", []string{
 			woken,
 			startSessionUse("toolu_w1", true),
@@ -369,6 +374,16 @@ func TestStopMuteReasonSessionPending(t *testing.T) {
 		{"other tool whose name lacks start_session", []string{
 			woken,
 			toolUseLine("assistant", "toolu_w1", "mcp__ccd_session__send_message", true),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
+		{"tool name only ends in start_session", []string{
+			woken,
+			toolUseLine("assistant", "toolu_w1", "mcp__foo__restart_session", true),
+			toolResultFor("w1", "toolu_w1", startedText, false),
+		}, ""},
+		{"cloud start never wakes the parent", []string{
+			woken,
+			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_w1","name":"mcp__ccd_session__start_session","input":{"initiation":"user_asked","target":"cloud","wake_when_done":true}}]}}`,
 			toolResultFor("w1", "toolu_w1", startedText, false),
 		}, ""},
 		{"tool_use only in an api-request-blob entry", []string{

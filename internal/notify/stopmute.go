@@ -181,10 +181,19 @@ var startSessionMarker = []byte("start_session")
 // yet to start, reads differently.
 const startedSessionPrefix = "Started session"
 
+// isStartSessionTool reports whether a tool name is the start_session tool,
+// bare or under an MCP server prefix (mcp__<server>__start_session). A name
+// that merely ends in the same letters, such as restart_session, is not.
+func isStartSessionTool(name string) bool {
+	return name == "start_session" || strings.HasSuffix(name, "__start_session")
+}
+
 // wakingStartSessionIDs returns the tool_use ids of the start_session calls in
 // an assistant line that asked to be woken when the new session's turn ends
 // (input.wake_when_done == true). Only "assistant" entries count: other entry
-// types (such as api-request-blob) repeat tool_use blocks.
+// types (such as api-request-blob) repeat tool_use blocks. A cloud start
+// (input.target == "cloud") doesn't count either: the app ignores
+// wake_when_done there and a cloud session never wakes the one that started it.
 func wakingStartSessionIDs(line []byte) [][]byte {
 	var e struct {
 		Type    string `json:"type"`
@@ -202,13 +211,14 @@ func wakingStartSessionIDs(line []byte) [][]byte {
 	}
 	var ids [][]byte
 	for _, b := range e.Message.Content {
-		if b.Type != "tool_use" || b.ID == "" || !strings.HasSuffix(b.Name, "start_session") {
+		if b.Type != "tool_use" || b.ID == "" || !isStartSessionTool(b.Name) {
 			continue
 		}
 		var in struct {
-			WakeWhenDone bool `json:"wake_when_done"`
+			WakeWhenDone bool   `json:"wake_when_done"`
+			Target       string `json:"target"`
 		}
-		if json.Unmarshal(b.Input, &in) == nil && in.WakeWhenDone {
+		if json.Unmarshal(b.Input, &in) == nil && in.WakeWhenDone && in.Target != "cloud" {
 			ids = append(ids, []byte(b.ID))
 		}
 	}
